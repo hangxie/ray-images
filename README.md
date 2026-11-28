@@ -201,7 +201,7 @@ The routes carry `/v1` themselves, as `mlx-stt-svc`'s do, so mount it at `route_
 
 ## Voice chat
 
-`serve_chat:app` is site-up's voice chat ([`media/voice-chat`](https://github.com/hangxie/site-up/tree/main/media/voice-chat)) as a Serve app. The page records speech; the replica sends it to STT for a transcript, streams a reply from an OpenAI-compatible LLM, and has TTS speak it one sentence at a time, so the first sentence plays while the rest is still being generated. The turn pipeline, the NDJSON events, and the page are the site-up service's; its README describes how a turn works. A WebSocket transport is tracked in [#14](https://github.com/hangxie/ray-images/issues/14).
+`serve_chat:app` is site-up's former voice chat ([`media/voice-chat`](https://github.com/hangxie/site-up/tree/aaaad01/media/voice-chat), since removed there) as a Serve app, and now the only voice chat. The page records speech; the replica sends it to STT for a transcript, streams a reply from an OpenAI-compatible LLM, and has TTS speak it one sentence at a time, so the first sentence plays while the rest is still being generated. The turn pipeline, the NDJSON events, and the page are the site-up service's; its README describes how a turn works. A WebSocket transport is tracked in [#14](https://github.com/hangxie/ray-images/issues/14).
 
 Mount it at its own route prefix, for example `route_prefix: /chat`, and open the page with a trailing slash (`/chat/`), since it uses relative URLs: `GET /` (page), `GET /health`, `GET /api/voices`, `POST /api/chat`.
 
