@@ -113,6 +113,12 @@ const deliver = (socket, event) => socket.onmessage({data: JSON.stringify(event)
   deliver(socket, {type: 'segment', start: 15, end: 17, text: 'Half a sentence.', language: 'chinese', paragraph: false, seconds: 0.2});
   const fresh = JSON.parse(storage.transcript);
   check(fresh.length === 1 && fresh[0].text === 'Half a sentence.', 'the meeting goes on in the new note');
+  for (const [speaker, overlap, text] of [[1, false, 'A'], [1, false, 'B'], [2, false, 'C'], [null, true, 'D']]) {
+    deliver(socket, {type: 'segment', start: 18, end: 19, speaker, overlap, text});
+  }
+  const turns = JSON.parse(storage.transcript).slice(1);
+  check(turns.map(e => e.text).join('|') === 'Speaker 1: A B|Speaker 2: C|Overlapping speech: D', 'speaker paragraphs');
+  check(turns[2].segments[0].text === 'Overlapping speech: D', 'subtitle cue flags overlap');
   $('meeting').onclick();
   check(JSON.parse(socket.sent.at(-1)).type === 'stop' && $('meeting').disabled, 'Stop sends stop and waits');
   deliver(socket, {type: 'done'});

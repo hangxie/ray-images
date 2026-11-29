@@ -12,7 +12,10 @@ import io
 import json
 import logging
 import os
+import re
 import time
+import unicodedata
+import zlib
 from math import gcd
 from pathlib import Path
 from typing import cast
@@ -25,6 +28,7 @@ from ray import serve
 from starlette.exceptions import HTTPException
 
 from caller_log import CallerLog
+from diarization import Diarizer
 
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT.parent / "VERSION"  # written by the image build, shared by all the apps
@@ -32,11 +36,75 @@ VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "dev"
 SAMPLE_RATE = 16_000
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # OpenAI's own limit for /v1/audio/transcriptions
 MAX_AUDIO_SECONDS = 300
+MAX_TARGET_POSITIONS = 448  # Whisper's decoder positions
 WINDOW_FRAMES = 3000  # Whisper's 30 s window in feature frames; longer audio is decoded long-form with timestamps
 PARTIAL_SECONDS = 1.0  # how often a live stream previews the text of the piece it is in
+LOOP_RATIO = 2.4  # OpenAI Whisper's compression-ratio threshold: text that compresses better is a decoding loop
+TOKENS_PER_SECOND = 15  # Whisper's output cap per second of audio: fast speech is under 10, so only loops reach it
+LOOP_TEMPERATURE = 0.4  # last retry samples, as OpenAI Whisper's temperature fallback does
+MIN_RUN_SECONDS = 1.0  # a shorter speaker run joins its neighbour: noise and timing jitter, not a turn
 PROMPT_TOKENS = 160  # previous text kept as Whisper's prompt; Whisper takes at most 223 (half its 448 positions)
 
 logger = logging.getLogger("ray.serve")
+REPEATS = re.compile(r"(\S.{1,29}?)(?:\s*\1){4,}", re.DOTALL)  # a 2-30 character run said five or more times
+
+
+def looping(text):
+    """Whether Whisper repeated itself, by OpenAI's test: the UTF-8 text compresses more than LOOP_RATIO."""
+    data = text.encode()
+    return len(data) > 0 and len(data) / len(zlib.compress(data)) > LOOP_RATIO
+
+
+def unloop(text):
+    """The text with each run repeated five or more times in a row kept once."""
+    return REPEATS.sub(r"\1", text)
+
+
+def joined(words):
+    """The text of (seconds, text) words."""
+    return "".join(text for _, text in words).strip()
+
+
+def timed_words(decode, tokens, times):
+    """(seconds, text) for Whisper tokens and their start times, merging tokens that split a character."""
+    words, unit, start = [], list[int](), 0.0
+    for token, at in zip(tokens, times, strict=True):
+        start = at if not unit else start
+        unit.append(token)
+        if "\ufffd" not in (text := decode(unit)):
+            words.append((start, text))
+            unit = []
+    return words
+
+
+def starts_word(text):
+    """Whether a Whisper token begins a word: after a space, or a CJK-style character that needs none.
+    Suffixes and punctuation don't, so they stay with the speaker before them."""
+    return text[:1].isspace() or (text[:1] != "" and unicodedata.category(text[0]) == "Lo")
+
+
+def by_speaker(words, turns, seconds):
+    """(start, end, text, labels) runs of words in one speaker's turns; a word belongs to the turn it starts in."""
+    runs: list[list] = []
+    for at, text in words:
+        labels = next((labels for _, end, labels in turns if at * SAMPLE_RATE < end), turns[-1][2])
+        if runs and (runs[-1][3] == labels or not starts_word(text)):
+            runs[-1][2] += text
+        else:
+            runs.append([at, seconds, text, labels])
+            if len(runs) > 1:
+                runs[-2][1] = at
+    folded: list[list] = []
+    for run in runs:  # a short run joins the one before it, or the next if it comes first
+        if folded and (run[1] - run[0] < MIN_RUN_SECONDS or folded[-1][3] == run[3]):
+            folded[-1][1], folded[-1][2] = run[1], folded[-1][2] + run[2]
+        elif folded and len(folded) == 1 and folded[0][1] - folded[0][0] < MIN_RUN_SECONDS:
+            folded[0] = [folded[0][0], run[1], folded[0][2] + run[2], run[3]]
+        else:
+            folded.append(run)
+    return [(start, end, text.strip(), labels) for start, end, text, labels in folded if text.strip()]
+
+
 api = FastAPI()
 api.add_middleware(CallerLog)
 
@@ -61,6 +129,9 @@ def error(status, message):
 def settings():
     """Replica settings, read on the head and passed through bind()."""
     return {
+        "segmentation": os.environ.get("STT_SEGMENTATION_MODEL"),
+        "verification": os.environ.get("STT_VERIFICATION_MODEL"),
+        "speaker_threshold": float(os.environ.get("STT_SPEAKER_THRESHOLD", "0.35")),
         "model": os.environ.get("STT_MODEL", "openai/whisper-large-v3-turbo"),
         "model_dir": os.environ.get("STT_MODEL_DIR"),  # local copy of the model; the Hub ID is used when unset
     }
@@ -232,6 +303,11 @@ class STT:
         self.id_to_language = {i: token.strip("<|>") for token, i in self.model.generation_config.lang_to_id.items()}
         self.device = f"{torch.cuda.get_device_name(0)} / CUDA {torch.version.cuda}"
         self.gpu = asyncio.Lock()
+        self.diarizer = None
+        if settings["segmentation"]:
+            if not settings["verification"]:
+                raise ValueError("STT_SEGMENTATION_MODEL needs STT_VERIFICATION_MODEL")
+            self.diarizer = Diarizer(settings["segmentation"], settings["verification"], settings["speaker_threshold"])
         # Warm up so the first real request does not pay for CUDA kernel selection.
         self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), None, "Warm up.")
         logger.info("STT ready; %.2f GB CUDA allocated", torch.cuda.memory_allocated() / 1e9)
@@ -272,7 +348,8 @@ class STT:
             return error(400, str(exc))
         try:
             started = time.perf_counter()
-            text, language = await self.run(audio, language)
+            words, language = await self.run(audio, language)
+            text = joined(words)
             elapsed = time.perf_counter() - started
         except Exception as exc:
             logger.exception("Transcription failed")
@@ -310,31 +387,54 @@ class STT:
         state = {"language": language, "context": ""}
         counts = {"pieces": 0, "segments": 0, "partials": 0}
 
+        profiles: list[np.ndarray] = []
+
+        async def speakers(diarizer, audio):
+            try:  # on CPU, alongside Whisper on the GPU
+                return await asyncio.to_thread(diarizer.turns, audio, profiles)
+            except Exception:
+                logger.exception("Speaker analysis failed; the piece goes unlabelled")
+                return None
+
         async def transcriber():
             while (piece := await pieces.get()) is not None:
                 counts["pieces"] += 1
+                audio, seconds = piece["audio"], len(piece["audio"]) / SAMPLE_RATE
+                started = time.perf_counter()
+                turns = asyncio.create_task(speakers(self.diarizer, audio)) if self.diarizer else None
                 try:
-                    started = time.perf_counter()
-                    text, found = await self.run(piece["audio"], state["language"], state["context"])
-                    elapsed = time.perf_counter() - started
+                    # Whisper hears the whole piece, so no words are lost at speaker changes; its word times place them.
+                    words, found = await self.run(audio, state["language"], state["context"], timed=True)
                 except Exception as exc:
                     logger.exception("Transcription failed")
                     await websocket.send_json({"type": "error", "message": str(exc)})
                     continue
-                if not text:
+                finally:
+                    found_turns = await turns if turns is not None else None
+                elapsed = time.perf_counter() - started
+                if not (text := joined(words)):
                     continue
                 state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
-                event = {"type": "segment", "start": round(piece["start"], 2), "end": round(piece["end"], 2)}
-                event |= {"text": text, "language": self.languages.get(found, found), "paragraph": piece["paragraph"]}
-                await websocket.send_json({**event, "seconds": round(elapsed, 2)})
-                counts["segments"] += 1
+                runs = by_speaker(words, found_turns, seconds) if found_turns else [(0, seconds, text, {})]
+                paragraph = piece["paragraph"]
+                for start, end, run_text, labels in runs:
+                    event = {
+                        "type": "segment",
+                        "start": round(piece["start"] + start, 2),
+                        "end": round(piece["start"] + end, 2),
+                    }
+                    event |= {"text": run_text, "language": self.languages.get(found, found), "paragraph": paragraph}
+                    await websocket.send_json({**event, **labels, "seconds": round(elapsed, 2)})
+                    counts["segments"] += 1
+                    paragraph = False
 
         async def preview(current):
             try:
-                text, _ = await self.run(current["audio"], state["language"], state["context"])
+                words, _ = await self.run(current["audio"], state["language"], state["context"])
             except Exception:
                 logger.exception("Preview failed")
                 return
+            text = joined(words)
             if text and segmenter.cuts == current["cuts"]:  # the piece is still going
                 await websocket.send_json({"type": "partial", "start": round(current["start"], 2), "text": text})
                 counts["partials"] += 1
@@ -406,17 +506,40 @@ class STT:
                 raise ValueError(f"Unknown language: {language}")
         return language
 
-    async def run(self, audio, language, prompt=""):
+    async def run(self, audio, language, prompt="", timed=False):
         async with self.gpu:
-            work = asyncio.ensure_future(asyncio.to_thread(self.transcribe, audio, language, prompt))
+            work = asyncio.ensure_future(asyncio.to_thread(self.checked, audio, language, prompt, timed))
             try:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:  # e.g. the stream closed; the thread can't be stopped, so keep the GPU
                 await asyncio.wait([work])
                 raise
 
-    def transcribe(self, audio, language, prompt=""):
-        """Transcript and language code (detected from the first 30 s if not given); `prompt` is the text before."""
+    def checked(self, audio, language, prompt="", timed=False):
+        """transcribe(), retried if Whisper looped: without the prompt (it often seeds the loop), then sampling at
+        LOOP_TEMPERATURE. A loop left after that is kept once, so it reaches neither the transcript nor the next
+        piece's prompt."""
+        attempts = (
+            [(prompt, 0.0), ("", 0.0), ("", LOOP_TEMPERATURE)]
+            if prompt.strip()
+            else [("", 0.0), ("", LOOP_TEMPERATURE)]
+        )
+        for given, temperature in attempts:
+            words, found = self.transcribe(audio, language, given, timed=timed, temperature=temperature)
+            if not looping(text := joined(words)):
+                return words, found
+            logger.warning(
+                "Whisper looped (%d chars, %s prompt, temperature %.1f)",
+                len(text),
+                "with" if given else "no",
+                temperature,
+            )
+        return [(words[0][0], unloop(text))], found
+
+    def transcribe(self, audio, language, prompt="", timed=False, temperature=0.0):
+        """(seconds, text) words and the language code (detected from the first 30 s if not given); `prompt` is the
+        text before. `timed` times each word from Whisper's cross-attention, up to 30 s; otherwise the text is one word
+        at 0. Up to 30 s, output is capped at TOKENS_PER_SECOND of audio, so a loop ends early."""
         import torch
 
         extract = self.processor.feature_extractor  # type: ignore[attr-defined]  # set by ProcessorMixin
@@ -440,15 +563,28 @@ class STT:
             if language is None:
                 detected = self.model.detect_language(input_features=features[..., :WINDOW_FRAMES])
                 language = self.id_to_language[int(detected[0])]
+            options = {"do_sample": True, "temperature": temperature} if temperature > 0 else {}
+            if not long_form:  # with the prompt and 4 start tokens, inside Whisper's 448 positions
+                cap = MAX_TARGET_POSITIONS - 4 - (len(prompt_ids) if prompt_ids is not None else 0)
+                options["max_new_tokens"] = min(cap, int(audio.size / SAMPLE_RATE * TOKENS_PER_SECOND) + 16)
+            timed = timed and not long_form
             tokens = self.model.generate(
                 features,
                 attention_mask=inputs.attention_mask.to("cuda:0"),
                 language=language,
                 task="transcribe",
                 return_timestamps=long_form,
+                return_token_timestamps=timed,
                 prompt_ids=prompt_ids,
+                **options,
             )
-        return self.processor.batch_decode(tokens, skip_special_tokens=True)[0].strip(), language
+        decode = self.processor.tokenizer.decode  # type: ignore[attr-defined]  # set by ProcessorMixin
+        if not timed:
+            return [(0.0, decode(tokens[0], skip_special_tokens=True).strip())], language
+        times = tokens["token_timestamps"][0].tolist()
+        return timed_words(
+            lambda unit: decode(unit, skip_special_tokens=True), tokens["sequences"][0].tolist(), times
+        ), language
 
 
 # mypy ignores class decorators (python/mypy#3135)
