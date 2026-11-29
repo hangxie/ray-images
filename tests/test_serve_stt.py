@@ -18,6 +18,7 @@ import serve_stt
 def replica(monkeypatch):
     monkeypatch.setattr(serve_stt, "PARTIAL_SECONDS", 1e9)  # no previews, except in test_stream_previews
     replica = object.__new__(cast(Any, serve_stt.STT).func_or_class)
+    replica.diarizer = None
     replica.model_id = "openai/whisper-tiny"
     replica.device = "CPU / CUDA none"
     replica.languages, replica.language_codes = LANGUAGES, TO_LANGUAGE_CODE
@@ -452,3 +453,16 @@ def test_caller_is_logged(client, caplog):
     assert health.startswith("GET /v1/health 200 ") and health.endswith(" consumer=svc email=a@example.com")
     assert stream.startswith("WS /v1/audio/stream accepted ")
     assert "secret" not in caplog.text
+
+
+def test_stream_speaker_turns(client, replica):
+    class TwoTurns:
+        def turns(self, audio, profiles):
+            return [(0, 8000, {"speaker": 1, "overlap": False}), (8000, len(audio), {"speaker": None, "overlap": True})]
+
+    replica.diarizer = TwoTurns()
+    first, second, done = stream(client, speech(1))
+    assert (first["speaker"], first["overlap"], first["start"], first["end"]) == (1, False, 0, 0.5)
+    assert (second["speaker"], second["overlap"], second["start"], second["end"]) == (None, True, 0.5, 1)
+    assert first["paragraph"] and not second["paragraph"]
+    assert done == {"type": "done"}

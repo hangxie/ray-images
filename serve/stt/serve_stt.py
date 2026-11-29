@@ -25,6 +25,7 @@ from ray import serve
 from starlette.exceptions import HTTPException
 
 from caller_log import CallerLog
+from diarization import Diarizer
 
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT.parent / "VERSION"  # written by the image build, shared by all the apps
@@ -61,6 +62,9 @@ def error(status, message):
 def settings():
     """Replica settings, read on the head and passed through bind()."""
     return {
+        "segmentation": os.environ.get("STT_SEGMENTATION_MODEL"),
+        "verification": os.environ.get("STT_VERIFICATION_MODEL"),
+        "speaker_threshold": float(os.environ.get("STT_SPEAKER_THRESHOLD", "0.35")),
         "model": os.environ.get("STT_MODEL", "openai/whisper-large-v3-turbo"),
         "model_dir": os.environ.get("STT_MODEL_DIR"),  # local copy of the model; the Hub ID is used when unset
     }
@@ -232,6 +236,11 @@ class STT:
         self.id_to_language = {i: token.strip("<|>") for token, i in self.model.generation_config.lang_to_id.items()}
         self.device = f"{torch.cuda.get_device_name(0)} / CUDA {torch.version.cuda}"
         self.gpu = asyncio.Lock()
+        self.diarizer = None
+        if settings["segmentation"]:
+            if not settings["verification"]:
+                raise ValueError("STT_SEGMENTATION_MODEL needs STT_VERIFICATION_MODEL")
+            self.diarizer = Diarizer(settings["segmentation"], settings["verification"], settings["speaker_threshold"])
         # Warm up so the first real request does not pay for CUDA kernel selection.
         self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), None, "Warm up.")
         logger.info("STT ready; %.2f GB CUDA allocated", torch.cuda.memory_allocated() / 1e9)
@@ -310,24 +319,40 @@ class STT:
         state = {"language": language, "context": ""}
         counts = {"pieces": 0, "segments": 0, "partials": 0}
 
+        profiles: list[np.ndarray] = []
+
         async def transcriber():
             while (piece := await pieces.get()) is not None:
                 counts["pieces"] += 1
-                try:
-                    started = time.perf_counter()
-                    text, found = await self.run(piece["audio"], state["language"], state["context"])
-                    elapsed = time.perf_counter() - started
-                except Exception as exc:
-                    logger.exception("Transcription failed")
-                    await websocket.send_json({"type": "error", "message": str(exc)})
-                    continue
-                if not text:
-                    continue
-                state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
-                event = {"type": "segment", "start": round(piece["start"], 2), "end": round(piece["end"], 2)}
-                event |= {"text": text, "language": self.languages.get(found, found), "paragraph": piece["paragraph"]}
-                await websocket.send_json({**event, "seconds": round(elapsed, 2)})
-                counts["segments"] += 1
+                spans: list[tuple[int, int, dict]] = [(0, len(piece["audio"]), {})]
+                if self.diarizer is not None:
+                    try:
+                        spans = await asyncio.to_thread(self.diarizer.turns, piece["audio"], profiles)  # CPU only
+                    except Exception:
+                        logger.exception("Speaker analysis failed; transcribing the whole piece")
+                paragraph = piece["paragraph"]
+                for start, end, labels in spans:
+                    try:
+                        started = time.perf_counter()
+                        text, found = await self.run(piece["audio"][start:end], state["language"], state["context"])
+                        elapsed = time.perf_counter() - started
+                    except Exception as exc:
+                        logger.exception("Transcription failed")
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                        continue
+                    if text:
+                        state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
+                    elif not labels.get("overlap"):
+                        continue
+                    event = {
+                        "type": "segment",
+                        "start": round(piece["start"] + start / SAMPLE_RATE, 2),
+                        "end": round(piece["start"] + end / SAMPLE_RATE, 2),
+                    }
+                    event |= {"text": text, "language": self.languages.get(found, found), "paragraph": paragraph}
+                    await websocket.send_json({**event, **labels, "seconds": round(elapsed, 2)})
+                    counts["segments"] += 1
+                    paragraph = False
 
         async def preview(current):
             try:

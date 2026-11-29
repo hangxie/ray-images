@@ -98,7 +98,16 @@ def test_tts_settings_defaults(monkeypatch):
 def test_stt_settings(monkeypatch):
     monkeypatch.delenv("STT_MODEL", raising=False)
     monkeypatch.setenv("STT_MODEL_DIR", "/models/whisper")
-    assert serve_stt.settings() == {"model": "openai/whisper-large-v3-turbo", "model_dir": "/models/whisper"}
+    monkeypatch.setenv("STT_SEGMENTATION_MODEL", "/models/seg")
+    monkeypatch.setenv("STT_VERIFICATION_MODEL", "/models/sv.onnx")
+    monkeypatch.delenv("STT_SPEAKER_THRESHOLD", raising=False)
+    assert serve_stt.settings() == {
+        "model": "openai/whisper-large-v3-turbo",
+        "model_dir": "/models/whisper",
+        "segmentation": "/models/seg",
+        "verification": "/models/sv.onnx",
+        "speaker_threshold": 0.35,
+    }
 
 
 def test_tts_deployment_options():
