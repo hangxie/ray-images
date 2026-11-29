@@ -12,7 +12,10 @@ import io
 import json
 import logging
 import os
+import re
 import time
+import unicodedata
+import zlib
 from math import gcd
 from pathlib import Path
 from typing import cast
@@ -35,9 +38,61 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # OpenAI's own limit for /v1/audio/transcri
 MAX_AUDIO_SECONDS = 300
 WINDOW_FRAMES = 3000  # Whisper's 30 s window in feature frames; longer audio is decoded long-form with timestamps
 PARTIAL_SECONDS = 1.0  # how often a live stream previews the text of the piece it is in
+LOOP_RATIO = 2.4  # OpenAI Whisper's compression-ratio threshold: text that compresses better is a decoding loop
 PROMPT_TOKENS = 160  # previous text kept as Whisper's prompt; Whisper takes at most 223 (half its 448 positions)
 
 logger = logging.getLogger("ray.serve")
+REPEATS = re.compile(r"(\S.{1,29}?)(?:\s*\1){4,}", re.DOTALL)  # a 2-30 character run said five or more times
+
+
+def looping(text):
+    """Whether Whisper repeated itself, by OpenAI's test: the UTF-8 text compresses more than LOOP_RATIO."""
+    data = text.encode()
+    return len(data) > 0 and len(data) / len(zlib.compress(data)) > LOOP_RATIO
+
+
+def unloop(text):
+    """The text with each run repeated five or more times in a row kept once."""
+    return REPEATS.sub(r"\1", text)
+
+
+def joined(words):
+    """The text of (seconds, text) words."""
+    return "".join(text for _, text in words).strip()
+
+
+def timed_words(decode, tokens, times):
+    """(seconds, text) for Whisper tokens and their start times, merging tokens that split a character."""
+    words, unit, start = [], list[int](), 0.0
+    for token, at in zip(tokens, times, strict=True):
+        start = at if not unit else start
+        unit.append(token)
+        if "\ufffd" not in (text := decode(unit)):
+            words.append((start, text))
+            unit = []
+    return words
+
+
+def starts_word(text):
+    """Whether a Whisper token begins a word: after a space, or a CJK-style character that needs none.
+    Suffixes and punctuation don't, so they stay with the speaker before them."""
+    return text[:1].isspace() or (text[:1] != "" and unicodedata.category(text[0]) == "Lo")
+
+
+def by_speaker(words, turns, seconds):
+    """(start, end, text, labels) runs of words in one speaker's turns; a word belongs to the turn it starts in."""
+    runs: list[list] = []
+    for at, text in words:
+        labels = next((labels for _, end, labels in turns if at * SAMPLE_RATE < end), turns[-1][2])
+        if runs and (runs[-1][3] == labels or not starts_word(text)):
+            runs[-1][2] += text
+        else:
+            runs.append([at, seconds, text, labels])
+            if len(runs) > 1:
+                runs[-2][1] = at
+    return [(start, end, text.strip(), labels) for start, end, text, labels in runs if text.strip()]
+
+
 api = FastAPI()
 api.add_middleware(CallerLog)
 
@@ -281,7 +336,8 @@ class STT:
             return error(400, str(exc))
         try:
             started = time.perf_counter()
-            text, language = await self.run(audio, language)
+            words, language = await self.run(audio, language)
+            text = joined(words)
             elapsed = time.perf_counter() - started
         except Exception as exc:
             logger.exception("Transcription failed")
@@ -321,45 +377,52 @@ class STT:
 
         profiles: list[np.ndarray] = []
 
+        async def speakers(diarizer, audio):
+            try:  # on CPU, alongside Whisper on the GPU
+                return await asyncio.to_thread(diarizer.turns, audio, profiles)
+            except Exception:
+                logger.exception("Speaker analysis failed; the piece goes unlabelled")
+                return None
+
         async def transcriber():
             while (piece := await pieces.get()) is not None:
                 counts["pieces"] += 1
-                spans: list[tuple[int, int, dict]] = [(0, len(piece["audio"]), {})]
-                if self.diarizer is not None:
-                    try:
-                        spans = await asyncio.to_thread(self.diarizer.turns, piece["audio"], profiles)  # CPU only
-                    except Exception:
-                        logger.exception("Speaker analysis failed; transcribing the whole piece")
+                audio, seconds = piece["audio"], len(piece["audio"]) / SAMPLE_RATE
+                started = time.perf_counter()
+                turns = asyncio.create_task(speakers(self.diarizer, audio)) if self.diarizer else None
+                try:
+                    # Whisper hears the whole piece, so no words are lost at speaker changes; its word times place them.
+                    words, found = await self.run(audio, state["language"], state["context"])
+                except Exception as exc:
+                    logger.exception("Transcription failed")
+                    await websocket.send_json({"type": "error", "message": str(exc)})
+                    continue
+                finally:
+                    found_turns = await turns if turns is not None else None
+                elapsed = time.perf_counter() - started
+                if not (text := joined(words)):
+                    continue
+                state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
+                runs = by_speaker(words, found_turns, seconds) if found_turns else [(0, seconds, text, {})]
                 paragraph = piece["paragraph"]
-                for start, end, labels in spans:
-                    try:
-                        started = time.perf_counter()
-                        text, found = await self.run(piece["audio"][start:end], state["language"], state["context"])
-                        elapsed = time.perf_counter() - started
-                    except Exception as exc:
-                        logger.exception("Transcription failed")
-                        await websocket.send_json({"type": "error", "message": str(exc)})
-                        continue
-                    if text:
-                        state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
-                    elif not labels.get("overlap"):
-                        continue
+                for start, end, run_text, labels in runs:
                     event = {
                         "type": "segment",
-                        "start": round(piece["start"] + start / SAMPLE_RATE, 2),
-                        "end": round(piece["start"] + end / SAMPLE_RATE, 2),
+                        "start": round(piece["start"] + start, 2),
+                        "end": round(piece["start"] + end, 2),
                     }
-                    event |= {"text": text, "language": self.languages.get(found, found), "paragraph": paragraph}
+                    event |= {"text": run_text, "language": self.languages.get(found, found), "paragraph": paragraph}
                     await websocket.send_json({**event, **labels, "seconds": round(elapsed, 2)})
                     counts["segments"] += 1
                     paragraph = False
 
         async def preview(current):
             try:
-                text, _ = await self.run(current["audio"], state["language"], state["context"])
+                words, _ = await self.run(current["audio"], state["language"], state["context"])
             except Exception:
                 logger.exception("Preview failed")
                 return
+            text = joined(words)
             if text and segmenter.cuts == current["cuts"]:  # the piece is still going
                 await websocket.send_json({"type": "partial", "start": round(current["start"], 2), "text": text})
                 counts["partials"] += 1
@@ -433,15 +496,28 @@ class STT:
 
     async def run(self, audio, language, prompt=""):
         async with self.gpu:
-            work = asyncio.ensure_future(asyncio.to_thread(self.transcribe, audio, language, prompt))
+            work = asyncio.ensure_future(asyncio.to_thread(self.checked, audio, language, prompt))
             try:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:  # e.g. the stream closed; the thread can't be stopped, so keep the GPU
                 await asyncio.wait([work])
                 raise
 
+    def checked(self, audio, language, prompt=""):
+        """transcribe(), again without the prompt if Whisper looped (the prompt often seeds the loop), then with any
+        loop left kept once, so a loop neither reaches the transcript nor becomes the next piece's prompt."""
+        words, found = self.transcribe(audio, language, prompt)
+        if looping(joined(words)) and prompt.strip():
+            logger.warning("Whisper looped (%d chars); retrying without the prompt", len(joined(words)))
+            words, found = self.transcribe(audio, language)
+        if looping(text := joined(words)):
+            logger.warning("Whisper looped without the prompt too (%d chars); keeping one of each repeat", len(text))
+            return [(words[0][0], unloop(text))], found
+        return words, found
+
     def transcribe(self, audio, language, prompt=""):
-        """Transcript and language code (detected from the first 30 s if not given); `prompt` is the text before."""
+        """(seconds, text) words and the language code (detected from the first 30 s if not given); `prompt` is the
+        text before. Up to 30 s the words are timed from Whisper's cross-attention; longer audio is one word at 0."""
         import torch
 
         extract = self.processor.feature_extractor  # type: ignore[attr-defined]  # set by ProcessorMixin
@@ -471,9 +547,16 @@ class STT:
                 language=language,
                 task="transcribe",
                 return_timestamps=long_form,
+                return_token_timestamps=not long_form,
                 prompt_ids=prompt_ids,
             )
-        return self.processor.batch_decode(tokens, skip_special_tokens=True)[0].strip(), language
+        decode = self.processor.tokenizer.decode  # type: ignore[attr-defined]  # set by ProcessorMixin
+        if long_form:
+            return [(0.0, decode(tokens[0], skip_special_tokens=True).strip())], language
+        times = tokens["token_timestamps"][0].tolist()
+        return timed_words(
+            lambda unit: decode(unit, skip_special_tokens=True), tokens["sequences"][0].tolist(), times
+        ), language
 
 
 # mypy ignores class decorators (python/mypy#3135)
