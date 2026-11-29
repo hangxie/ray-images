@@ -26,7 +26,7 @@ def replica(monkeypatch):
     replica.gpu = asyncio.Lock()
     replica.detector = lambda: loud  # exact cuts; Silero itself is tested on real speech below
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         replica.calls.append((audio, language))
         return [(0.0, "Hello world.")], language or "fr"
 
@@ -150,7 +150,7 @@ def test_empty_body(client):
 
 
 def test_transcription_failure_is_500(client, replica):
-    def fail(audio, language, prompt=""):
+    def fail(audio, language, prompt="", **_):
         raise RuntimeError("CUDA error")
 
     replica.transcribe = fail
@@ -323,7 +323,7 @@ def stream(client, audio, query=""):
 def test_stream_transcribes_pieces_with_context(client, replica):
     prompts = []
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         prompts.append((prompt, language))
         return [(0.0, f"Piece {len(prompts)}.")], language or "fr"
 
@@ -345,7 +345,7 @@ def test_stream_previews_the_piece_being_spoken(client, replica, monkeypatch):
     monkeypatch.setattr(serve_stt, "PARTIAL_SECONDS", 1.0)
     seen = []
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         seen.append(audio.size / 16000)
         return [(0.0, f"{audio.size / 16000:.1f} s.")], "en"
 
@@ -368,14 +368,14 @@ def test_stream_language_is_given(client, replica):
 
 
 def test_stream_skips_empty_text(client, replica):
-    replica.transcribe = lambda audio, language, prompt="": ([], "en")
+    replica.transcribe = lambda audio, language, prompt="", **_: ([], "en")
     assert stream(client, speech(1.0)) == [{"type": "done"}]
 
 
 def test_stream_reports_failed_pieces_and_goes_on(client, replica):
     prompts = []
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         prompts.append(prompt)
         if len(prompts) == 1:
             raise RuntimeError("CUDA error")
@@ -399,7 +399,7 @@ def test_cancelled_transcription_keeps_the_gpu_until_it_finishes(replica):
 
     release, finished = threading.Event(), []
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         release.wait(5)
         finished.append(True)
         return [(0.0, "Done.")], "en"
@@ -460,28 +460,28 @@ def test_stream_speaker_turns(client, replica):
 
     class TwoTurns:
         def turns(self, audio, profiles):
-            return [(0, 8000, one), (8000, len(audio), both)]
+            return [(0, 24000, one), (24000, len(audio), both)]
 
     calls = []
 
-    def transcribe(audio, language, prompt=""):
+    def transcribe(audio, language, prompt="", **_):
         calls.append(audio.size)
-        return [(0.0, " Hello"), (0.3, " there,"), (0.6, " no"), (0.8, " you.")], "en"
+        return [(0.0, " Hello"), (0.6, " there,"), (1.5, " no"), (2.2, " you.")], "en"
 
     replica.diarizer, replica.transcribe = TwoTurns(), transcribe
-    first, second, done = stream(client, speech(1))
-    assert calls == [16000]  # Whisper hears the whole piece once
+    first, second, done = stream(client, speech(3))
+    assert calls == [48000]  # Whisper hears the whole piece once
     assert (first["text"], first["start"], first["end"], first["speaker"], first["overlap"]) == (
         "Hello there,",
         0,
-        0.6,
+        1.5,
         1,
         False,
     )
     assert (second["text"], second["start"], second["end"], second["speaker"], second["overlap"]) == (
         "no you.",
-        0.6,
-        1,
+        1.5,
+        3,
         None,
         True,
     )
@@ -501,20 +501,29 @@ def test_stream_without_speakers_when_analysis_fails(client, replica):
 
 def test_words_follow_the_turn_they_start_in():
     a, b = {"speaker": 1}, {"speaker": 2}
-    words = [(0.0, " One"), (0.4, " two"), (1.1, " three"), (1.5, " four"), (2.2, " five")]
-    turns = [(0, 16000, a), (16000, 32000, b), (32000, 48000, a)]
-    assert serve_stt.by_speaker(words, turns, 3.0) == [
-        (0.0, 1.1, "One two", a),
-        (1.1, 2.2, "three four", b),
-        (2.2, 3.0, "five", a),
+    turns = [(0, 19200, a), (19200, 38400, b), (38400, 64000, a)]  # 0-1.2 s, 1.2-2.4 s, 2.4-4 s
+    words = [(0.0, " One"), (0.4, " two"), (1.3, " three"), (1.7, " four"), (2.5, " five")]
+    assert serve_stt.by_speaker(words, turns, 4.0) == [
+        (0.0, 1.3, "One two", a),
+        (1.3, 2.5, "three four", b),
+        (2.5, 4.0, "five", a),
     ]
     # Punctuation, word pieces and CJK punctuation stay with the speaker before them; CJK characters may start a run.
-    words = [(0.0, " Sum"), (0.9, "mar"), (1.0, "ization"), (1.2, "."), (1.4, " Yes"), (2.1, "\uff0c"), (2.3, "好")]
-    assert serve_stt.by_speaker(words, turns, 3.0) == [
+    words = [(0.0, " Sum"), (1.25, "mar"), (1.3, "ization"), (1.35, "."), (1.4, " Yes"), (2.45, "\uff0c"), (2.6, "好")]
+    assert serve_stt.by_speaker(words, turns, 4.0) == [
         (0.0, 1.4, "Summarization.", a),
-        (1.4, 2.3, "Yes\uff0c", b),
-        (2.3, 3.0, "好", a),
+        (1.4, 2.6, "Yes\uff0c", b),
+        (2.6, 4.0, "好", a),
     ]
+
+
+def test_short_runs_join_a_neighbour():
+    a, b = {"speaker": 1}, {"speaker": 2}
+    blip = [(0, 16000, a), (16000, 20800, b), (20800, 48000, a)]  # b speaks for 0.3 s
+    words = [(0.0, " Hello"), (1.0, " uh"), (1.3, " world")]
+    assert serve_stt.by_speaker(words, blip, 3.0) == [(0.0, 3.0, "Hello uh world", a)]
+    first = [(0, 8000, b), (8000, 48000, a)]  # a short first run joins the next
+    assert serve_stt.by_speaker([(0.0, " Ok"), (0.5, " so")], first, 3.0) == [(0.0, 3.0, "Ok so", a)]
 
 
 def test_timed_words_keep_characters_whole():
@@ -527,3 +536,51 @@ def test_timed_words_keep_characters_whole():
     words = serve_stt.timed_words(decode, tokens, [i / 10 for i in range(len(tokens))])
     assert "".join(w for _, w in words) == text and all("\ufffd" not in w for _, w in words)
     assert words[:2] == [(0.0, "这"), (0.3, "是")]
+
+
+def test_loop_detection_and_trimming():
+    loop = "没想到 这老小子" + "一只高傲的" * 50 + "狼"
+    assert serve_stt.looping(loop) and serve_stt.unloop(loop) == "没想到 这老小子一只高傲的狼"
+    for text in [
+        "好家伙再怎么说大哥你曾经也是一头高傲的狼啊",
+        "哈哈哈",
+        "好 好 好",
+        "no no no no",
+        "Thank you. Thank you.",
+    ]:
+        assert not serve_stt.looping(text) and serve_stt.unloop(text) == text
+
+
+def test_looping_text_is_retried_without_the_prompt_then_sampled(replica):
+    tries = []
+
+    def transcribe(audio, language, prompt="", timed=False, temperature=0.0):
+        tries.append((prompt, temperature))
+        return [(0.0, "一只高傲的" * 40 if prompt else "这老小子")], "zh"
+
+    replica.transcribe = transcribe
+    assert replica.checked(speech(1), None, "一只高傲的老狼") == ([(0.0, "这老小子")], "zh")
+    assert tries == [("一只高傲的老狼", 0.0), ("", 0.0)]
+    tries.clear()
+
+    def stuck(audio, language, prompt="", timed=False, temperature=0.0):
+        tries.append((prompt, temperature))
+        return [(0.5, "好"), *[(1 + i / 10, "一只高傲的") for i in range(40)]], "zh"
+
+    replica.transcribe = stuck
+    assert replica.checked(speech(1), None) == ([(0.5, "好一只高傲的")], "zh")
+    assert tries == [("", 0.0), ("", serve_stt.LOOP_TEMPERATURE)]
+
+
+def test_only_final_segments_are_timed(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_stt, "PARTIAL_SECONDS", 1.0)
+    calls: list[bool] = []
+
+    def transcribe(audio, language, prompt="", timed=False, **_):
+        calls.append(timed)
+        return [(0.0, "Hi.")], "en"
+
+    replica.transcribe = transcribe
+    events = stream(client, np.concatenate([speech(6.0), silence(1.0)]))
+    assert any(e["type"] == "partial" for e in events)
+    assert calls.count(True) == 1 and calls[-1]  # previews untimed, the piece's segment timed

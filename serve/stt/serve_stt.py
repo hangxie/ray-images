@@ -36,9 +36,13 @@ VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "dev"
 SAMPLE_RATE = 16_000
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # OpenAI's own limit for /v1/audio/transcriptions
 MAX_AUDIO_SECONDS = 300
+MAX_TARGET_POSITIONS = 448  # Whisper's decoder positions
 WINDOW_FRAMES = 3000  # Whisper's 30 s window in feature frames; longer audio is decoded long-form with timestamps
 PARTIAL_SECONDS = 1.0  # how often a live stream previews the text of the piece it is in
 LOOP_RATIO = 2.4  # OpenAI Whisper's compression-ratio threshold: text that compresses better is a decoding loop
+TOKENS_PER_SECOND = 15  # Whisper's output cap per second of audio: fast speech is under 10, so only loops reach it
+LOOP_TEMPERATURE = 0.4  # last retry samples, as OpenAI Whisper's temperature fallback does
+MIN_RUN_SECONDS = 1.0  # a shorter speaker run joins its neighbour: noise and timing jitter, not a turn
 PROMPT_TOKENS = 160  # previous text kept as Whisper's prompt; Whisper takes at most 223 (half its 448 positions)
 
 logger = logging.getLogger("ray.serve")
@@ -90,7 +94,15 @@ def by_speaker(words, turns, seconds):
             runs.append([at, seconds, text, labels])
             if len(runs) > 1:
                 runs[-2][1] = at
-    return [(start, end, text.strip(), labels) for start, end, text, labels in runs if text.strip()]
+    folded: list[list] = []
+    for run in runs:  # a short run joins the one before it, or the next if it comes first
+        if folded and (run[1] - run[0] < MIN_RUN_SECONDS or folded[-1][3] == run[3]):
+            folded[-1][1], folded[-1][2] = run[1], folded[-1][2] + run[2]
+        elif folded and len(folded) == 1 and folded[0][1] - folded[0][0] < MIN_RUN_SECONDS:
+            folded[0] = [folded[0][0], run[1], folded[0][2] + run[2], run[3]]
+        else:
+            folded.append(run)
+    return [(start, end, text.strip(), labels) for start, end, text, labels in folded if text.strip()]
 
 
 api = FastAPI()
@@ -392,7 +404,7 @@ class STT:
                 turns = asyncio.create_task(speakers(self.diarizer, audio)) if self.diarizer else None
                 try:
                     # Whisper hears the whole piece, so no words are lost at speaker changes; its word times place them.
-                    words, found = await self.run(audio, state["language"], state["context"])
+                    words, found = await self.run(audio, state["language"], state["context"], timed=True)
                 except Exception as exc:
                     logger.exception("Transcription failed")
                     await websocket.send_json({"type": "error", "message": str(exc)})
@@ -494,30 +506,40 @@ class STT:
                 raise ValueError(f"Unknown language: {language}")
         return language
 
-    async def run(self, audio, language, prompt=""):
+    async def run(self, audio, language, prompt="", timed=False):
         async with self.gpu:
-            work = asyncio.ensure_future(asyncio.to_thread(self.checked, audio, language, prompt))
+            work = asyncio.ensure_future(asyncio.to_thread(self.checked, audio, language, prompt, timed))
             try:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:  # e.g. the stream closed; the thread can't be stopped, so keep the GPU
                 await asyncio.wait([work])
                 raise
 
-    def checked(self, audio, language, prompt=""):
-        """transcribe(), again without the prompt if Whisper looped (the prompt often seeds the loop), then with any
-        loop left kept once, so a loop neither reaches the transcript nor becomes the next piece's prompt."""
-        words, found = self.transcribe(audio, language, prompt)
-        if looping(joined(words)) and prompt.strip():
-            logger.warning("Whisper looped (%d chars); retrying without the prompt", len(joined(words)))
-            words, found = self.transcribe(audio, language)
-        if looping(text := joined(words)):
-            logger.warning("Whisper looped without the prompt too (%d chars); keeping one of each repeat", len(text))
-            return [(words[0][0], unloop(text))], found
-        return words, found
+    def checked(self, audio, language, prompt="", timed=False):
+        """transcribe(), retried if Whisper looped: without the prompt (it often seeds the loop), then sampling at
+        LOOP_TEMPERATURE. A loop left after that is kept once, so it reaches neither the transcript nor the next
+        piece's prompt."""
+        attempts = (
+            [(prompt, 0.0), ("", 0.0), ("", LOOP_TEMPERATURE)]
+            if prompt.strip()
+            else [("", 0.0), ("", LOOP_TEMPERATURE)]
+        )
+        for given, temperature in attempts:
+            words, found = self.transcribe(audio, language, given, timed=timed, temperature=temperature)
+            if not looping(text := joined(words)):
+                return words, found
+            logger.warning(
+                "Whisper looped (%d chars, %s prompt, temperature %.1f)",
+                len(text),
+                "with" if given else "no",
+                temperature,
+            )
+        return [(words[0][0], unloop(text))], found
 
-    def transcribe(self, audio, language, prompt=""):
+    def transcribe(self, audio, language, prompt="", timed=False, temperature=0.0):
         """(seconds, text) words and the language code (detected from the first 30 s if not given); `prompt` is the
-        text before. Up to 30 s the words are timed from Whisper's cross-attention; longer audio is one word at 0."""
+        text before. `timed` times each word from Whisper's cross-attention, up to 30 s; otherwise the text is one word
+        at 0. Up to 30 s, output is capped at TOKENS_PER_SECOND of audio, so a loop ends early."""
         import torch
 
         extract = self.processor.feature_extractor  # type: ignore[attr-defined]  # set by ProcessorMixin
@@ -541,17 +563,23 @@ class STT:
             if language is None:
                 detected = self.model.detect_language(input_features=features[..., :WINDOW_FRAMES])
                 language = self.id_to_language[int(detected[0])]
+            options = {"do_sample": True, "temperature": temperature} if temperature > 0 else {}
+            if not long_form:  # with the prompt and 4 start tokens, inside Whisper's 448 positions
+                cap = MAX_TARGET_POSITIONS - 4 - (len(prompt_ids) if prompt_ids is not None else 0)
+                options["max_new_tokens"] = min(cap, int(audio.size / SAMPLE_RATE * TOKENS_PER_SECOND) + 16)
+            timed = timed and not long_form
             tokens = self.model.generate(
                 features,
                 attention_mask=inputs.attention_mask.to("cuda:0"),
                 language=language,
                 task="transcribe",
                 return_timestamps=long_form,
-                return_token_timestamps=not long_form,
+                return_token_timestamps=timed,
                 prompt_ids=prompt_ids,
+                **options,
             )
         decode = self.processor.tokenizer.decode  # type: ignore[attr-defined]  # set by ProcessorMixin
-        if long_form:
+        if not timed:
             return [(0.0, decode(tokens[0], skip_special_tokens=True).strip())], language
         times = tokens["token_timestamps"][0].tolist()
         return timed_words(
