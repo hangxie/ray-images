@@ -211,6 +211,10 @@ def test_text_too_long_for_max_tokens(client):
         ({"stream_format": "sse", "speed": 1.5}, "speed is not supported when streaming"),
         ({"response_format": "aac"}, "response_format must be one of: mp3, opus, flac, wav, pcm"),
         ({"stream_format": "ndjson"}, "stream_format must be audio or sse"),
+        ({"opus_page_ms": 20}, "opus_page_ms must be between 50 and 1600"),
+        ({"opus_page_ms": 1601}, "opus_page_ms must be between 50 and 1600"),
+        ({"opus_page_ms": "NaN"}, "opus_page_ms must be between 50 and 1600"),
+        ({"opus_page_ms": 100}, "opus_page_ms requires streamed opus"),
         (
             {"stream_format": "audio", "response_format": "flac"},
             "A streamed response_format must be one of: mp3, opus, wav, pcm",
@@ -405,17 +409,40 @@ def noise(seconds):
     return (np.clip(samples, -1, 1) * 32767).astype("<i2")
 
 
-def test_stream_opus_sends_each_piece():
-    """Each fed piece comes out in whole Ogg pages, short of at most a page (100 ms) and the packet in progress."""
-    encoder = serve_tts.StreamEncoder("opus", RATE)
+@pytest.mark.parametrize("page_ms", [50, 100, 200])
+def test_stream_opus_sends_each_piece(page_ms):
+    """Each fed piece comes out in whole Ogg pages, short of at most a page and the packet in progress."""
+    encoder = serve_tts.StreamEncoder("opus", RATE, page_ms)
     piece = serve_tts.STREAM_FRAMES * RATE * 2 // 25  # 12.5 Hz codec frames
     audio, data = noise(5), b""
     for start in range(0, audio.size, piece):
         data += encoder.feed(audio[start : start + piece].tobytes())
         fed_ms = 1000 * min(start + piece, audio.size) / RATE
-        assert ogg_granule(data) / 48 >= fed_ms - 130
+        assert ogg_granule(data) / 48 >= fed_ms - page_ms - 40
     data += encoder.close()
     assert sf.info(io.BytesIO(data)).frames == audio.size
+    position, previous, longest = 0, 0, 0
+    while position < len(data):
+        segments = data[position + 26]
+        granule = struct.unpack_from("<q", data, position + 6)[0]
+        if not data[position + 5] & 4:  # final page includes encoder padding
+            longest = max(longest, granule - previous)
+        previous = granule
+        position += 27 + segments + sum(data[position + 27 : position + 27 + segments])
+    assert longest == ((page_ms + 19) // 20) * 960
+
+
+def test_stream_opus_page_request(client, replica):
+    page_sizes = []
+
+    async def record(options, response_format, stream_format, opus_page_ms):
+        page_sizes.append(opus_page_ms)
+        return serve_tts.Response(status_code=200)
+
+    replica.stream_speech = record
+    response = tts(client, stream_format="sse", response_format="opus", opus_page_ms=200)
+    assert response.status_code == 200
+    assert page_sizes == [200]
 
 
 @pytest.mark.parametrize(("level", "target"), [(serve_tts.OPUS_COMPRESSION, 32), (0.5, 131)])
@@ -429,7 +456,8 @@ def test_opus_bitrate(monkeypatch, level, target, stream):
         data = encoder.feed(audio.tobytes()) + encoder.close()
     else:
         data = serve_tts.encode(audio.astype(np.float32) / 32767, RATE, "opus")[0]
-    assert 8 * len(data) / 10 / 1000 == pytest.approx(target, rel=0.12)  # VBR, plus Ogg pages when streamed
+    overhead = 3.7 if stream else 0  # three 20 ms packets per page at the 50 ms minimum
+    assert 8 * len(data) / 10 / 1000 == pytest.approx(target + overhead, rel=0.12)
 
 
 @pytest.mark.parametrize("stream_format", ["audio", "sse"])
