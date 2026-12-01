@@ -1,7 +1,8 @@
 """Ray Serve voice chat: speech -> STT -> streamed LLM reply -> TTS per sentence, streamed back to the browser.
 
-`GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (NDJSON events). STT, the LLM and TTS are
-OpenAI-style URLs, so replicas are CPU-only. Worker threads call them; an interrupt shuts their sockets.
+`GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (NDJSON events, audio as `pcm` or `opus`).
+STT, the LLM and TTS are OpenAI-style URLs, so replicas are CPU-only. Worker threads call them; an interrupt shuts
+their sockets.
 """
 
 import asyncio
@@ -11,6 +12,7 @@ import html
 import http.client
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -23,9 +25,11 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from scipy import signal
 from starlette.exceptions import HTTPException
 
 from caller_log import CallerLog
@@ -47,6 +51,9 @@ BACKEND_TIMEOUT = 120
 TTS_BUSY_WAIT = 20
 TTS_BUSY_STATUSES = (429, 503)
 TTS_SAMPLE_RATE = 24000  # OpenAI's pcm rate, for a TTS that doesn't send X-Sample-Rate
+PCM_SAMPLE_RATE = 16000
+# TTS response formats the page can play piece by piece; Opus is relayed as TTS's Ogg pages
+CODECS = ("pcm", "opus")
 POOL_IDLE_PER_ORIGIN = 8  # idle keep-alive connections kept per backend; more are closed
 DRAIN_TIMEOUT = 5  # how long to wait for the rest of a TTS stream after its `done` before giving up on reuse
 
@@ -403,15 +410,15 @@ def run_llm(config, turn, messages, chunks):
         chunks.put(None)
 
 
-def run_tts(config, turn, chunks, voice, language):
-    """Synthesize chunks in order, one at a time, each streamed as PCM over SSE so playback starts early."""
+def run_tts(config, turn, chunks, voice, language, codec):
+    """Synthesize chunks in order, one at a time, each streamed in `codec` over SSE so playback starts early."""
     failed = False
     try:
         index = 0
         while (text := chunks.get()) is not None:
             if failed or turn.cancelled.is_set():
                 continue  # drain until the LLM worker finishes
-            request = {"input": text, "voice": voice, "language": language, "response_format": "pcm"}
+            request = {"input": text, "voice": voice, "language": language, "response_format": codec}
             body = json.dumps({**request, "stream_format": "sse"}).encode()
             deadline = time.monotonic() + TTS_BUSY_WAIT
             try:
@@ -432,7 +439,7 @@ def run_tts(config, turn, chunks, voice, language):
                 try:
                     if not response.getheader("Content-Type", "").startswith("text/event-stream"):
                         raise BackendError("TTS", response.status, "answered without an event stream")
-                    if stream_tts(turn, response, index, text):
+                    if stream_tts(turn, response, index, text, codec):
                         finish(connection, response)
                 finally:
                     turn.close(connection, response)
@@ -453,9 +460,40 @@ def finish(connection, response):
         response.read()
 
 
-def stream_tts(turn, response, index, text):
-    """Forward each PCM piece as an `audio` event, text on the first; False if the turn was cancelled."""
+class PCMResampler:
+    """Reduce PCM bandwidth with a causal filter whose state survives streamed pieces."""
+
+    def __init__(self, sample_rate):
+        self.sample_rate = min(sample_rate, PCM_SAMPLE_RATE)
+        common = math.gcd(sample_rate, self.sample_rate)
+        self.up, self.down = self.sample_rate // common, sample_rate // common
+        self.phase = 0
+        if self.up != self.down:
+            width = max(self.up, self.down)
+            self.taps = signal.firwin(20 * width + 1, 1 / width, window=("kaiser", 5.0)) * self.up
+            self.state = np.zeros(len(self.taps) - 1)
+
+    def feed(self, pcm):
+        if self.up == self.down:
+            return pcm
+        samples = np.frombuffer(pcm, dtype="<i2")
+        if not samples.size:
+            return b""
+        expanded = np.zeros(len(samples) * self.up)
+        expanded[:: self.up] = samples
+        filtered, self.state = signal.lfilter(self.taps, [1.0], expanded, zi=self.state)
+        output = filtered[self.phase :: self.down]
+        self.phase = (self.phase - len(expanded)) % self.down
+        return np.clip(np.rint(output), -32768, 32767).astype("<i2").tobytes()
+
+
+def stream_tts(turn, response, index, text, codec):
+    """Forward each piece as an `audio` event, text on the first; False if the turn was cancelled.
+
+    A `pcm` piece also has its length in seconds; an `opus` one is whole Ogg pages of one stream per chunk.
+    """
     sample_rate = int(response.getheader("X-Sample-Rate") or TTS_SAMPLE_RATE)
+    resampler = PCMResampler(sample_rate) if codec == "pcm" else None
     part = 0
     for line in response:
         if turn.cancelled.is_set():
@@ -464,17 +502,19 @@ def stream_tts(turn, response, index, text):
             continue  # the blank line ending each event
         event = json.loads(line[5:])
         if event["type"] == "speech.audio.delta":
-            pcm = event["audio"]
-            seconds = len(base64.b64decode(pcm)) / 2 / sample_rate
-            turn.emit(
-                type="audio",
-                index=index,
-                part=part,
-                text=text if part == 0 else None,
-                pcm=pcm,
-                sample_rate=sample_rate,
-                seconds=round(seconds, 2),
-            )
+            audio = {"type": "audio", "index": index, "part": part, "text": text if part == 0 else None}
+            if codec == "pcm":
+                assert resampler is not None
+                pcm = resampler.feed(base64.b64decode(event["audio"]))
+                seconds = len(pcm) / 2 / resampler.sample_rate
+                audio |= {
+                    "pcm": base64.b64encode(pcm).decode(),
+                    "sample_rate": resampler.sample_rate,
+                    "seconds": round(seconds, 2),
+                }
+            else:
+                audio |= {"opus": event["audio"]}
+            turn.emit(**audio)
             part += 1
         elif event["type"] == "error":
             raise BackendError("TTS", 500, event["error"]["message"])
@@ -547,6 +587,7 @@ class Chat:
     @api.get("/")
     def page(self):
         page = (ROOT / "chat.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
+        page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
 
     @api.get("/health")
@@ -592,16 +633,19 @@ class Chat:
             if not isinstance(voice, str) or not voice:
                 raise ValueError("Select a voice")
             past = history(req.get("history", []))
+            codec = req.get("codec", "pcm")
+            if codec not in CODECS:
+                raise ValueError(f"codec must be one of: {', '.join(CODECS)}")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             return reply(400, {"error": str(exc)})
         turn = Turn(asyncio.get_running_loop(), self.config["tokens"], self.pool)
         return StreamingResponse(
-            self.converse(turn, started, audio, text, voice, past),
+            self.converse(turn, started, audio, text, voice, past, codec),
             media_type="application/x-ndjson; charset=utf-8",
             headers={"Cache-Control": "no-store"},
         )
 
-    async def converse(self, turn, started, audio, text, voice, past):
+    async def converse(self, turn, started, audio, text, voice, past, codec):
         """The turn's events, ending with `done`; Serve cancels this when the client disconnects."""
         timings, finished = {}, False
         try:
@@ -630,7 +674,9 @@ class Chat:
             ]
             chunks: queue.Queue[str | None] = queue.Queue()
             threading.Thread(target=run_llm, args=(self.config, turn, messages, chunks), daemon=True).start()
-            threading.Thread(target=run_tts, args=(self.config, turn, chunks, voice, language), daemon=True).start()
+            threading.Thread(
+                target=run_tts, args=(self.config, turn, chunks, voice, language, codec), daemon=True
+            ).start()
             reply_text = ""
             while True:
                 event = await turn.events.get()

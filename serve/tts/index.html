@@ -22,9 +22,17 @@ details {margin: .8rem 0} summary {cursor: pointer} #settings label {display: in
 <p><label>Reference voice <select id="voice" required></select></label></p>
 <p><label for="text">Text to speak</label></p>
 <textarea id="text" rows="6" required placeholder="Text to speak in the selected reference voice."></textarea>
-<p><label>Seed <input id="seed" type="number" min="0" max="4294967295" value="0" style="width: 6rem"></label> <label>Speed <input id="speed" type="number" style="width: 4.5rem"></label> <label>Volume <input id="volume" type="number" style="width: 4.5rem"> LUFS</label> <label><input id="split" type="checkbox" style="padding: 0"> Split into paragraphs</label> <button id="submit">Generate</button> <button id="stop" type="button" hidden>Stop</button></p>
+<p><label><input id="live" type="checkbox"> Play as speech is generated</label> <label><input id="split" type="checkbox" style="padding: 0"> Split into paragraphs</label> <button id="submit">Generate</button> <button id="stop" type="button" hidden>Stop</button></p>
+<details><summary>Advanced settings</summary><div id="settings">
+<label>Audio format <select id="format"><option value="mp3">MP3</option><option value="opus">Opus (Ogg)</option><option value="wav">WAV</option><option value="flac">FLAC</option><option value="pcm">PCM (16-bit)</option></select></label>
+<label>Response delivery <select id="stream"><option value="">Complete clip</option><option value="audio">Audio stream</option><option value="sse">SSE stream</option></select></label>
+<label>Opus page duration <input id="opus_page_ms" type="number" step="1" disabled> ms</label>
+<label>Seed <input id="seed" type="number" min="0" max="4294967295" value="0"></label>
+<label>Speed <input id="speed" type="number"></label>
+<label>Volume <input id="volume" type="number"> LUFS</label>
+<label>Language <select id="language"></select></label></div>
 <p class="muted">Speed re-times the finished audio while preserving pitch. Volume is the output loudness in LUFS every voice is normalized to, so each one plays at the same level; a louder target is capped to avoid clipping. Neither changes how the voice is generated.</p>
-<details><summary>Generation settings</summary><div id="settings"><label>Language <select id="language"></select></label></div>
+<p class="muted">Live playback uses PCM or Opus over SSE and keeps a complete clip for replay when finished. PCM works without a streaming decoder; Opus requires browser WebCodecs support. Opus always uses 20 ms frames. Page duration controls how many frames are grouped for streaming; the minimum is 50 ms. Speed is available for complete clips, and FLAC cannot stream.</p>
 <p><button id="reset" type="button">Reset to defaults</button></p>
 <p class="muted">Lower temperature or top-p makes delivery steadier and split paragraphs more alike, but flatter; very low values can cause repetition. Top-k 0 disables it. Max tokens caps each request at 12.5 tokens per second of audio; left empty, it is set from the text length at about twice normal speech. Set it for text that runs long when spoken, such as acronyms.</p></details>
 </form>
@@ -35,9 +43,10 @@ details {margin: .8rem 0} summary {cursor: pointer} #settings label {display: in
 <p class="muted">With splitting on, each paragraph (line) is generated as its own request, one at a time, and plays in order as it returns. Check voice similarity, naturalness, missing or repeated words, glitches, seams between paragraphs, and the ending. Reference clips use their matching transcript. Audio is generated on the homelab GPU; live results stay in the browser.</p>
 <script>
 const $ = id => document.getElementById(id);
+{{AUDIO_STREAM}}
 const PARAGRAPH_PAUSE = 0.5;
 const LABELS = {temperature: 'Temperature', top_k: 'Top-k', top_p: 'Top-p', repetition_penalty: 'Repetition penalty', max_tokens: 'Max tokens'};
-let run, sampling = {}, speedDefault = 1, volumeDefault = -20;
+let run, sampling = {}, speedDefault = 1, volumeDefault = -20, pageDefault = 50;
 const describe = r => `${Number(r.audio_seconds).toFixed(2)} s audio in ${Number(r.wall_seconds).toFixed(2)} s · RTF ${Number(r.rtf).toFixed(3)}`;
 async function initialize() {
   const [health, listed] = await Promise.all(['v1/health', 'v1/audio/voices'].map(async url => {
@@ -50,6 +59,8 @@ async function initialize() {
   speedDefault = health.speed.default;
   Object.assign($('volume'), {min: health.volume.min, max: health.volume.max, step: 1, value: health.volume.default});
   volumeDefault = health.volume.default;
+  Object.assign($('opus_page_ms'), health.opus_page_ms, {value: health.opus_page_ms.default});
+  pageDefault = health.opus_page_ms.default;
   sampling = health.sampling;
   for (const [name, range] of Object.entries(sampling)) {
     const label = document.createElement('label'), input = document.createElement('input');
@@ -60,9 +71,74 @@ async function initialize() {
   if (voices.includes('hang-en')) $('voice').value = 'hang-en';
   if (!voices.length) { $('submit').disabled = true; $('message').textContent = 'No reference WAVs with matching transcripts are available.'; }
 }
+function updateSettings() {
+  const live = $('live').checked;
+  if (live) {
+    $('stream').value = 'sse';
+    if (!['pcm', 'opus'].includes($('format').value)) $('format').value = 'pcm';
+  }
+  $('stream').disabled = live;
+  const streaming = $('stream').value !== '';
+  for (const option of $('format').options) option.disabled = live ? !['pcm', 'opus'].includes(option.value) : streaming && option.value === 'flac';
+  if (streaming && $('format').value === 'flac') $('format').value = 'mp3';
+  $('speed').disabled = streaming;
+  $('opus_page_ms').disabled = !streaming || $('format').value !== 'opus';
+}
+$('format').addEventListener('change', updateSettings);
+$('stream').addEventListener('change', updateSettings);
+$('live').addEventListener('change', updateSettings);
+function requestOptions() {
+  const stream = $('stream').value;
+  return {voice: $('voice').value, response_format: $('format').value, seed: Number($('seed').value), speed: stream ? 1 : Number($('speed').value), volume: Number($('volume').value), language: $('language').value,
+    ...(stream ? {stream_format: stream} : {}),
+    ...(!$('opus_page_ms').disabled ? {opus_page_ms: Number($('opus_page_ms').value)} : {}),
+    ...Object.fromEntries(Object.keys(sampling).filter(name => $(name).value !== '').map(name => [name, Number($(name).value)]))};
+}
+function pcmAudio(context, bytes, rate) {
+  if (!Number.isFinite(rate) || rate <= 0 || bytes.byteLength % 2) throw new Error('Invalid streamed PCM audio');
+  const samples = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const audio = context.createBuffer(1, bytes.byteLength / 2, rate), channel = audio.getChannelData(0);
+  for (let i = 0; i < channel.length; i++) channel[i] = samples.getInt16(i * 2, true) / 32768;
+  return audio;
+}
+async function audioResponse(response, format, onAudio) {
+  if (!response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+    if (onAudio) throw new Error('Live playback requires an SSE response');
+    return {response, blob: await response.blob()};
+  }
+  const parts = [], reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const headers = new Headers(response.headers);
+  let pending = '', done = false;
+  try { for (;;) {
+    const chunk = await reader.read();
+    pending += chunk.value || '';
+    let end;
+    while ((end = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, end).trim(); pending = pending.slice(end + 1);
+      if (!line.startsWith('data:')) continue;
+      const event = JSON.parse(line.slice(5));
+      if (event.type === 'error') throw new Error(event.error.message);
+      if (event.type === 'speech.audio.delta') {
+        const bytes = Uint8Array.from(atob(event.audio), c => c.charCodeAt(0));
+        parts.push(bytes);
+        onAudio?.(bytes, Number(headers.get('X-Sample-Rate')));
+      }
+      if (event.type === 'speech.audio.done') {
+        done = true;
+        for (const [name, field] of Object.entries({'X-Audio-Seconds': 'audio_seconds', 'X-Synthesis-Seconds': 'synthesis_seconds', 'X-RTF': 'rtf', 'X-Token-Limited': 'token_limited'})) headers.set(name, event[field]);
+      }
+    }
+    if (chunk.done) break;
+  } } finally {
+    if (!done) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (!done) throw new Error('Audio stream ended without finishing');
+  return {response: {headers}, blob: new Blob(parts, {type: {mp3: 'audio/mpeg', opus: 'audio/ogg', wav: 'audio/wav', pcm: 'audio/pcm'}[format]})};
+}
 // Android Chrome drops requests in the background: resend one that was in flight while hidden, and retry a dropped
 // or busy (503) one until Stop.
-async function synthesize(current, body, info) {
+async function synthesize(current, body, info, format, onAudio) {
   for (let retry = false; ; retry = true) {
     if (retry) { info.textContent = 'Connection lost; retrying…'; await new Promise(resolve => setTimeout(resolve, 1000)); }
     if (run !== current) throw new DOMException('Stopped', 'AbortError');
@@ -72,9 +148,10 @@ async function synthesize(current, body, info) {
       const response = await fetch('v1/audio/speech', {method: 'POST', headers: {'Content-Type': 'application/json'}, signal: AbortSignal.any([current.controller.signal, attempt.signal]), body});
       if (response.status === 503) continue;
       if (!response.ok) throw new Error((await response.json()).error.message);
-      return {response, blob: await response.blob()};
+      return await audioResponse(response, format, onAudio);
     } catch (error) {
       if (current.controller.signal.aborted || !(error instanceof TypeError || attempt.signal.aborted)) throw error;
+      if (current.receivedAudio) throw new Error('Audio stream interrupted. Generate again to restart.');
     }
   }
 }
@@ -84,16 +161,16 @@ document.addEventListener('visibilitychange', () => {
 });
 function stop() {
   if (!run) return;
-  run.controller.abort(); run.context.close(); run.timers.forEach(clearTimeout); run.urls.forEach(URL.revokeObjectURL); run = undefined;
+  run.controller.abort(); run.player?.close(); run.sources.forEach(source => source.stop()); run.context.close(); run.timers.forEach(clearTimeout); run.urls.forEach(URL.revokeObjectURL); run = undefined;
 }
-$('reset').addEventListener('click', () => { $('language').value = 'auto'; $('speed').value = speedDefault; $('volume').value = volumeDefault; for (const [name, range] of Object.entries(sampling)) $(name).value = range.default ?? ''; });
+$('reset').addEventListener('click', () => { $('live').checked = false; $('format').value = 'mp3'; $('stream').value = ''; $('seed').value = 0; $('opus_page_ms').value = pageDefault; $('language').value = 'auto'; $('speed').value = speedDefault; $('volume').value = volumeDefault; for (const [name, range] of Object.entries(sampling)) $(name).value = range.default ?? ''; updateSettings(); });
 $('stop').addEventListener('click', () => { stop(); $('message').textContent = 'Stopped.'; });
 $('form').addEventListener('submit', async event => {
   event.preventDefault(); stop();
-  const text = $('text').value, pieces = ($('split').checked ? text.split('\n') : [text]).map(piece => piece.trim()).filter(Boolean);
+  const text = $('text').value, live = $('live').checked, options = requestOptions(), pieces = ($('split').checked ? text.split('\n') : [text]).map(piece => piece.trim()).filter(Boolean);
   if (!pieces.length) return;
   // Create the audio context inside the click so later pieces can start without another gesture.
-  const current = run = {controller: new AbortController(), context: new AudioContext(), timers: [], urls: []};
+  const current = run = {controller: new AbortController(), context: new AudioContext(), timers: [], urls: [], sources: new Set()};
   const {context} = current, started = performance.now();
   $('submit').disabled = true; $('submit').textContent = 'Generating…'; $('stop').hidden = false;
   $('message').textContent = ''; $('stats').textContent = ''; $('pieces').replaceChildren();
@@ -104,29 +181,67 @@ $('form').addEventListener('submit', async event => {
   });
   let next = 0, firstAudio, audioSeconds = 0, synthesisSeconds = 0, limited = 0;
   try {
+    await context.resume();
+    if (live && options.response_format === 'opus') {
+      const supported = typeof AudioDecoder !== 'undefined' && await AudioDecoder.isConfigSupported({codec: 'opus', sampleRate: 48000, numberOfChannels: 1}).then(result => result.supported, () => false);
+      if (!supported) throw new Error('Live Opus playback is unavailable in this browser. Select PCM.');
+    }
     for (const [i, piece] of pieces.entries()) {
-      items[i].info.textContent = 'Generating…';
-      const body = JSON.stringify({input: piece, voice: $('voice').value, response_format: 'wav', seed: Number($('seed').value), speed: Number($('speed').value), volume: Number($('volume').value), language: $('language').value, ...Object.fromEntries(Object.keys(sampling).filter(name => $(name).value !== '').map(name => [name, Number($(name).value)]))});
-      const {response, blob} = await synthesize(current, body, items[i].info).catch(error => { throw error.name === 'AbortError' ? error : new Error(`Piece ${i + 1}: ${error.message}`); });
-      const buffer = await context.decodeAudioData(await blob.arrayBuffer());
       if (run !== current) return;
-      const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination);
-      const at = Math.max(next, context.currentTime) + (i ? PARAGRAPH_PAUSE : 0);
-      source.start(at); next = at + buffer.duration;
-      current.timers.push(setTimeout(() => { items.forEach(x => x.item.classList.remove('playing')); items[i].item.classList.add('playing'); }, (at - context.currentTime) * 1000));
-      source.onended = () => items[i].item.classList.remove('playing');
-      firstAudio ??= (performance.now() - started) / 1000;
-      const url = URL.createObjectURL(blob); current.urls.push(url);
+      items[i].info.textContent = 'Generating…';
+      let firstBuffer = true, liveSeconds = 0, pending = 0;
+      current.receivedAudio = false;
+      const schedule = buffer => {
+        if (run !== current || current.controller.signal.aborted) return;
+        const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination);
+        const at = Math.max(next + (firstBuffer && i ? PARAGRAPH_PAUSE : 0), context.currentTime + 0.05);
+        source.start(at); next = at + buffer.duration;
+        pending++; firstBuffer = false; liveSeconds += buffer.duration; current.sources.add(source);
+        firstAudio ??= (performance.now() - started) / 1000 + at - context.currentTime;
+        $('stats').textContent = `${i + 1}/${pieces.length} pieces · first audio after ${firstAudio.toFixed(2)} s`;
+        current.timers.push(setTimeout(() => { if (run === current) { items.forEach(x => x.item.classList.remove('playing')); items[i].item.classList.add('playing'); } }, (at - context.currentTime) * 1000));
+        source.onended = () => { current.sources.delete(source); if (!--pending) items[i].item.classList.remove('playing'); };
+      };
+      if (live && options.response_format === 'opus') current.player = createOpusPlayer(context, schedule, () => run !== current || current.controller.signal.aborted);
+      const body = JSON.stringify({input: piece, ...options});
+      const onAudio = live ? (bytes, rate) => {
+        if (run !== current) return;
+        current.receivedAudio = true;
+        if (options.response_format === 'opus') current.player.feed(bytes);
+        else if (bytes.length) schedule(pcmAudio(context, bytes, rate));
+      } : undefined;
+      let result;
+      try {
+        result = await synthesize(current, body, items[i].info, options.response_format, onAudio);
+        if (live && current.player) await current.player.finish();
+      } catch (error) { throw error.name === 'AbortError' ? error : new Error(`Piece ${i + 1}: ${error.message}`); }
+      finally { current.player?.close(); current.player = null; }
+      if (run !== current) return;
+      const {response, blob} = result;
+      let buffer, playable = blob;
+      if (options.response_format === 'pcm') {
+        const data = await blob.arrayBuffer(), rate = Number(response.headers.get('X-Sample-Rate'));
+        buffer = live ? {duration: liveSeconds} : pcmAudio(context, new Uint8Array(data), rate);
+        const header = new ArrayBuffer(44), view = new DataView(header);
+        for (const [at, text] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']]) [...text].forEach((c, j) => view.setUint8(at + j, c.charCodeAt(0)));
+        view.setUint32(4, 36 + data.byteLength, true); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+        view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true); view.setUint32(40, data.byteLength, true);
+        playable = new Blob([header, data], {type: 'audio/wav'});
+      } else buffer = live ? {duration: liveSeconds} : await context.decodeAudioData(await blob.arrayBuffer());
+      if (run !== current) return;
+      if (!live) schedule(buffer);
+      const url = URL.createObjectURL(playable); current.urls.push(url);
       const audio = document.createElement('audio'); audio.controls = true; audio.src = url;
       const header = name => response.headers.get(name);
-      items[i].info.textContent = describe({audio_seconds: header('X-Audio-Seconds'), wall_seconds: header('X-Synthesis-Seconds'), rtf: header('X-RTF')});
+      const measured = header('X-Synthesis-Seconds') !== null;
+      items[i].info.textContent = measured ? describe({audio_seconds: header('X-Audio-Seconds'), wall_seconds: header('X-Synthesis-Seconds'), rtf: header('X-RTF')}) : `${buffer.duration.toFixed(2)} s audio · audio stream received`;
       if (header('X-Token-Limited') === 'true') { limited++; items[i].info.classList.add('warn'); items[i].info.textContent += ' · hit the token limit'; }
       items[i].item.append(audio);
       audioSeconds += Number(header('X-Audio-Seconds')); synthesisSeconds += Number(header('X-Synthesis-Seconds'));
-      $('stats').textContent = `${i + 1}/${pieces.length} pieces · first audio after ${firstAudio.toFixed(2)} s · ` + describe({audio_seconds: audioSeconds, wall_seconds: synthesisSeconds, rtf: synthesisSeconds / audioSeconds});
+      $('stats').textContent = `${i + 1}/${pieces.length} pieces · first audio after ${firstAudio.toFixed(2)} s` + (measured ? ' · ' + describe({audio_seconds: audioSeconds, wall_seconds: synthesisSeconds, rtf: synthesisSeconds / audioSeconds}) : '');
     }
     if (limited) $('message').textContent = `${limited} piece(s) hit the token limit. Check them for repetition or a cut-off ending.`;
-  } catch (error) { if (run === current) $('message').textContent = error.message; }
+  } catch (error) { if (run === current) { $('message').textContent = error.message; stop(); } }
   finally {
     if (run === current || !run) { $('submit').disabled = false; $('submit').textContent = 'Generate'; }
     // Keep Stop available until the queued audio has finished playing.

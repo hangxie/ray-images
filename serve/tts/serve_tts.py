@@ -62,6 +62,11 @@ OPENAI_FORMATS = {
 STREAM_FORMATS = ("mp3", "opus", "wav", "pcm")
 # CBR (~80 kb/s): a stream has no Xing header, so readers misjudge a VBR one's length
 STREAM_MP3_COMPRESSION = 0.5
+# 32 kb/s: libsndfile's Opus bitrate is (1 - level) * 250 + 6 kb/s; its frames are always 20 ms
+OPUS_COMPRESSION = 0.896
+# libsndfile writes an Ogg page per 1 s of Opus by default, which held each streamed piece back until the next
+STREAM_OPUS_PAGE_MS = 50.0
+SFC_SET_OGG_PAGE_LATENCY = 0x1303  # sndfile.h; soundfile has no wrapper
 
 logger = logging.getLogger("ray.serve")
 api = FastAPI()
@@ -100,8 +105,9 @@ def encode(audio, sample_rate, response_format):
     if response_format == "pcm":
         return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes(), "audio/pcm"
     container, subtype, media_type = OPENAI_FORMATS[response_format]
+    extra = {"compression_level": OPUS_COMPRESSION} if subtype == "OPUS" else {}
     output = io.BytesIO()
-    sf.write(output, audio, sample_rate, format=container, subtype=subtype)
+    sf.write(output, audio, sample_rate, format=container, subtype=subtype, **extra)
     return output.getvalue(), media_type
 
 
@@ -114,7 +120,7 @@ def wav_header(sample_rate):
 class StreamEncoder:
     """Incremental encoder: `feed(pcm)` and `close()` return the newly encoded bytes."""
 
-    def __init__(self, response_format, sample_rate):
+    def __init__(self, response_format, sample_rate, opus_page_ms=STREAM_OPUS_PAGE_MS):
         self.file, self.head = None, b""
         if response_format == "wav":
             self.head = wav_header(sample_rate)
@@ -122,10 +128,17 @@ class StreamEncoder:
             import soundfile as sf
 
             container, subtype, _ = OPENAI_FORMATS[response_format]
-            mp3 = container == "MP3"
-            extra = {"bitrate_mode": "CONSTANT", "compression_level": STREAM_MP3_COMPRESSION} if mp3 else {}
+            extra: dict[str, Any] = {}
+            if container == "MP3":
+                extra = {"bitrate_mode": "CONSTANT", "compression_level": STREAM_MP3_COMPRESSION}
+            elif subtype == "OPUS":
+                extra = {"compression_level": OPUS_COMPRESSION}
             self.buffer, self.sent = io.BytesIO(), 0
             self.file = sf.SoundFile(self.buffer, "w", sample_rate, 1, subtype, format=container, **extra)
+            if subtype == "OPUS":
+                # returns 0 whether or not it took; tests check the pages
+                latency = sf._ffi.new("double*", opus_page_ms)
+                sf._snd.sf_command(self.file._file, SFC_SET_OGG_PAGE_LATENCY, latency, sf._ffi.sizeof("double"))
 
     def feed(self, pcm):
         if self.file is None:
@@ -483,6 +496,7 @@ class TTS:
     @api.get("/")
     def page(self):
         page = (ROOT / "index.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
+        page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
 
     @api.get("/v1/health")
@@ -502,6 +516,7 @@ class TTS:
                 },
                 "speed": {"default": SPEED_DEFAULT, "min": SPEED_MIN, "max": SPEED_MAX},
                 "volume": {"default": VOLUME_DEFAULT, "min": VOLUME_MIN, "max": VOLUME_MAX},
+                "opus_page_ms": {"default": STREAM_OPUS_PAGE_MS, "min": 50, "max": 1600},
             },
         )
 
@@ -532,6 +547,11 @@ class TTS:
                 raise ValueError("stream_format must be audio or sse")
             if stream_format and response_format not in STREAM_FORMATS:
                 raise ValueError(f"A streamed response_format must be one of: {', '.join(STREAM_FORMATS)}")
+            opus_page_ms = float(req.get("opus_page_ms", STREAM_OPUS_PAGE_MS))
+            if not 50 <= opus_page_ms <= 1600:
+                raise ValueError("opus_page_ms must be between 50 and 1600")
+            if "opus_page_ms" in req and not (stream_format and response_format == "opus"):
+                raise ValueError("opus_page_ms requires streamed opus")
             options = self.options(req, stream=stream_format is not None)
         except KeyError as exc:
             return openai_error(400, f"Missing field {exc}")
@@ -540,7 +560,7 @@ class TTS:
         except (ValueError, TypeError, AttributeError) as exc:
             return openai_error(400, str(exc))
         if stream_format:
-            return await self.stream_speech(options, response_format, stream_format)
+            return await self.stream_speech(options, response_format, stream_format, opus_page_ms)
         options.pop("text_tokens")
         try:
             return reply(200, *await self.clip(options, response_format))
@@ -616,7 +636,7 @@ class TTS:
             "text_tokens": text_tokens,
         }
 
-    async def stream_speech(self, options, response_format, stream_format):
+    async def stream_speech(self, options, response_format, stream_format, opus_page_ms=STREAM_OPUS_PAGE_MS):
         """Reply as speech is generated: encoded bytes (`audio`) or SSE events (`sse`).
 
         It starts at the first piece, so earlier failures are an error status; later ones an SSE `error` or a cut.
@@ -649,7 +669,7 @@ class TTS:
             await finish(abandoned=False)
             return openai_error(500, first["error"], "server_error")
         sample_rate = self.tts.model.speech_tokenizer.get_output_sample_rate()
-        encoder = StreamEncoder(response_format, sample_rate)
+        encoder = StreamEncoder(response_format, sample_rate, opus_page_ms)
         sse = stream_format == "sse"
 
         def delta(data):

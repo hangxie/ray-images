@@ -32,6 +32,7 @@
 <header>
   <h1>Voice chat <span id="version">{{VERSION}}</span></h1>
   <label>Voice <select id="voice"></select></label>
+  <label>Audio <select id="codec"><option value="auto">Auto</option><option value="opus">Opus</option><option value="pcm">PCM</option></select></label>
   <button id="handsfree" type="button">Hands-free: off</button>
   <button id="clear" type="button">New conversation</button>
 </header>
@@ -77,6 +78,18 @@ async function loadVoices() {
   } catch (err) { status(`Voices unavailable: ${err.message}`); }
 }
 $('voice').onchange = () => localStorage.setItem('voice', $('voice').value);
+$('codec').value = localStorage.getItem('codec') || 'auto';
+$('codec').onchange = () => localStorage.setItem('codec', $('codec').value);
+
+// Auto takes Opus (a tenth of PCM's bandwidth) where WebCodecs decodes it, else PCM.
+let opusSupported = null;
+function audioCodec() {
+  const chosen = $('codec').value;
+  if (chosen !== 'auto') return Promise.resolve(chosen);
+  opusSupported ??= typeof AudioDecoder === 'undefined' ? Promise.resolve(false)
+    : AudioDecoder.isConfigSupported({codec: 'opus', sampleRate: 48000, numberOfChannels: 1}).then(r => r.supported, () => false);
+  return opusSupported.then(ok => ok ? 'opus' : 'pcm');
+}
 
 async function start() {
   ctx = ctx || new AudioContext();
@@ -187,7 +200,7 @@ function base64Bytes(b64) {
 
 // Barge-in: stop speaking, cancel the server pipeline, and keep what was said so far in the history.
 function interrupt() {
-  if (turn) turn.cancelled = true;  // playback still decoding for it must not start
+  if (turn) { turn.cancelled = true; turn.opus?.close(); }  // playback still decoding for it must not start
   if (controller) controller.abort();
   controller = null;
   for (const s of sources) { try { s.stop(); } catch {} }
@@ -211,8 +224,9 @@ function pcmBuffer(event) {
   return audio;
 }
 
-function play(event) {
-  const audio = pcmBuffer(event);
+function play(event) { schedule(pcmBuffer(event)); }
+
+function schedule(audio) {
   const source = ctx.createBufferSource();
   source.buffer = audio;
   source.connect(ctx.destination);
@@ -223,10 +237,18 @@ function play(event) {
   source.onended = () => { sources = sources.filter(s => s !== source); };
 }
 
+{{AUDIO_STREAM}}
+
+function opusPlayer(current) {
+  return createOpusPlayer(ctx, schedule, () => current.cancelled, err => status(`Playback error: ${err.message}`));
+}
+
 async function send(payload, userText) {
+  const codec = await audioCodec();
   interrupt();
-  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false};
+  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false, codec, bytes: 0};
   const current = turn;
+  if (codec === 'opus') current.opus = opusPlayer(current);
   controller = new AbortController();
   const signal = controller.signal;
   status('Thinking…');
@@ -234,7 +256,7 @@ async function send(payload, userText) {
   let playing = Promise.resolve();
   try {
     const res = await fetch('api/chat', {method: 'POST', signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({...payload, history, voice: $('voice').value})});
+      body: JSON.stringify({...payload, history, voice: $('voice').value, codec})});
     if (!res.ok) throw new Error((await res.json()).error);
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let pending = '';
@@ -256,7 +278,13 @@ async function send(payload, userText) {
           current.reply += event.delta;
           current.bot.text.textContent = current.reply;
         } else if (event.type === 'audio') {
-          playing = playing.then(() => current.cancelled || play(event)).catch(err => status(`Playback error: ${err.message}`));
+          const data = event.opus ?? event.pcm;
+          current.bytes += data.length * 3 / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+          if (event.opus) {
+            try { current.opus.feed(new Uint8Array(base64Bytes(event.opus))); } catch (err) { status(`Playback error: ${err.message}`); }
+          } else {
+            playing = playing.then(() => current.cancelled || play(event)).catch(err => status(`Playback error: ${err.message}`));
+          }
           status(`Speaking · chunk ${event.index + 1}`);
         } else if (event.type === 'error') {
           const div = document.createElement('div');
@@ -265,15 +293,17 @@ async function send(payload, userText) {
           $('log').append(div);
         } else if (event.type === 'done') {
           const t = event.timings;
-          if (current.bot) current.bot.meta.textContent = `first token ${t.llm_first_token ?? '-'}s · first audio ${t.first_audio ?? '-'}s · LLM done ${t.llm_done ?? '-'}s`;
+          if (current.bot) current.bot.meta.textContent = `first token ${t.llm_first_token ?? '-'}s · first audio ${t.first_audio ?? '-'}s · LLM done ${t.llm_done ?? '-'}s · ${current.codec} ${Math.round(current.bytes / 1024)} kB`;
           current.reply = event.reply || current.reply;
         }
       }
     }
     await playing;  // a WAV may still be decoding, with later chunks queued behind it
+    if (current.opus) await current.opus.finish();
     if (turn === current) { finishTurn(false); controller = null; idleStatus(); }
   } catch (err) {
     current.cancelled = true;  // a decode still pending for this turn must not start speaking
+    current.opus?.close();
     if (err.name !== 'AbortError') { status(`Error: ${err.message}`); if (turn === current) interrupt(); }
   }
 }

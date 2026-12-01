@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+import numpy as np
 import pytest
 from conftest import serve_client
 
@@ -324,7 +325,8 @@ def test_text_turn(client, backends):
     audio = [e for e in events if e["type"] == "audio"]
     assert [(e["index"], e["part"]) for e in audio] == [(0, 0), (0, 1), (1, 0), (1, 1)]
     assert [e["text"] for e in audio] == ["Hello there.", None, "How are you today?", None]
-    assert audio[0]["sample_rate"] == 24000 and audio[0]["seconds"] == 0.1
+    assert audio[0]["sample_rate"] == 16000 and audio[0]["seconds"] == 0.1
+    assert len(base64.b64decode(audio[0]["pcm"])) == 3200
     assert "first_audio" in audio[0] and "first_audio" not in audio[1]
     done = events[-1]
     assert done["type"] == "done" and done["reply"] == "Hello there. How are you today?"
@@ -340,6 +342,42 @@ def test_text_turn(client, backends):
         for text in ("Hello there.", "How are you today?")
     ]
     assert backends.sent("stt") == []
+
+
+@pytest.mark.parametrize("rate", [16000, 24000, 44100, 48000])
+def test_pcm_resampler_chunk_boundaries(rate):
+    samples = (12000 * np.sin(2 * np.pi * 1000 * np.arange(rate) / rate)).astype("<i2")
+    whole = serve_chat.PCMResampler(rate).feed(samples.tobytes())
+    stream = serve_chat.PCMResampler(rate)
+    pieces = b"".join(stream.feed(piece.tobytes()) for piece in np.array_split(samples, 137))
+    assert pieces == whole
+    assert len(whole) == 32000
+    output = np.frombuffer(whole, dtype="<i2")[100:]
+    assert np.sqrt(np.mean(output.astype(float) ** 2)) == pytest.approx(12000 / np.sqrt(2), rel=0.02)
+
+
+def test_pcm_resampler_filters_aliasing():
+    samples = (12000 * np.sin(2 * np.pi * 10000 * np.arange(24000) / 24000)).astype("<i2")
+    output = np.frombuffer(serve_chat.PCMResampler(24000).feed(samples.tobytes()), dtype="<i2")[100:]
+    assert np.sqrt(np.mean(output.astype(float) ** 2)) < 100
+
+
+def test_pcm_resampler_keeps_lower_rates():
+    pcm = np.arange(8000, dtype="<i2").tobytes()
+    stream = serve_chat.PCMResampler(8000)
+    assert stream.sample_rate == 8000
+    assert stream.feed(pcm) == pcm
+
+
+def test_opus_turn(client, backends):
+    """Opus pieces are relayed as TTS sent them, without PCM's sample rate and length."""
+    events = chat(client, text="Hi", codec="opus")
+    audio = [e for e in events if e["type"] == "audio"]
+    assert [(e["index"], e["part"]) for e in audio] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert all(e["opus"] == base64.b64encode(b"\0\0" * 2400).decode() for e in audio)
+    assert not any({"pcm", "sample_rate", "seconds"} & e.keys() for e in audio)
+    assert [tts["response_format"] for tts in backends.sent("tts")] == ["opus", "opus"]
+    assert events[-1]["type"] == "done"
 
 
 def test_voice_and_language_follow_the_request(client, backends):
@@ -418,6 +456,7 @@ def test_tts_without_an_event_stream_is_an_error(client, backends):
         (b'{"audio": "not base64!"}', "base64"),
         (b'{"text": "Hi", "history": "x"}', "history must be a list"),
         (b'{"text": "Hi", "voice": 3}', "Select a voice"),
+        (b'{"text": "Hi", "codec": "wav"}', "codec must be one of: pcm, opus"),
         (b'["Hi"]', "attribute"),
     ],
 )
@@ -446,7 +485,7 @@ def test_disconnect_cancels_backend_requests(backends, replica):
         events, first = [], asyncio.Event()
 
         async def consume():
-            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", []):
+            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", [], "pcm"):
                 events.append(json.loads(item))
                 if events[-1]["type"] == "audio":
                     first.set()
