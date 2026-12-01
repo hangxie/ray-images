@@ -237,75 +237,10 @@ function schedule(audio) {
   source.onended = () => { sources = sources.filter(s => s !== source); };
 }
 
-// Ogg Opus (RFC 7845) as TTS streams it: each audio event is whole Ogg pages, each sentence its own Ogg stream.
-// Opus frame length in microseconds by TOC configuration (RFC 6716 3.1).
-const OPUS_FRAME_US = [10, 20, 40, 60, 10, 20, 40, 60, 10, 20, 40, 60, 10, 20, 10, 20, 2.5, 5, 10, 20, 2.5, 5, 10, 20,
-  2.5, 5, 10, 20, 2.5, 5, 10, 20].map(ms => ms * 1000);
+{{AUDIO_STREAM}}
 
-function opusDuration(packet) {
-  return [1, 2, 2, packet[1] & 0x3f][packet[0] & 3] * OPUS_FRAME_US[packet[0] >> 3];
-}
-
-// The packets completed in `bytes`, whole Ogg pages; `carry` holds the start of a packet continued on a later page.
-function oggPackets(bytes, carry) {
-  const packets = [];
-  let at = 0;
-  while (at < bytes.length) {
-    if (String.fromCharCode(...bytes.subarray(at, at + 4)) !== 'OggS' || at + 27 > bytes.length) throw new Error('Opus audio is not whole Ogg pages');
-    const count = bytes[at + 26], lacing = bytes.subarray(at + 27, at + 27 + count);
-    let body = at + 27 + count;
-    for (const size of lacing) {
-      carry.push(bytes.subarray(body, body + size));
-      body += size;
-      if (size < 255) {
-        const packet = new Uint8Array(carry.reduce((n, part) => n + part.length, 0));
-        carry.reduce((offset, part) => { packet.set(part, offset); return offset + part.length; }, 0);
-        packets.push(packet);
-        carry.length = 0;
-      }
-    }
-    at = body;
-  }
-  return packets;
-}
-
-// One decoder per turn decodes its sentences' packets back to back, configured by the first OpusHead; every stream's
-// headers are skipped. Its output is scheduled as it comes, in order, like PCM pieces.
 function opusPlayer(current) {
-  const carry = [];
-  let decoder = null, timestamp = 0;
-  const output = data => {
-    if (current.cancelled) { data.close(); return; }
-    const audio = ctx.createBuffer(1, data.numberOfFrames, data.sampleRate);
-    data.copyTo(audio.getChannelData(0), {planeIndex: 0, format: 'f32-planar'});
-    data.close();
-    schedule(audio);
-  };
-  return {
-    feed(bytes) {
-      for (const packet of oggPackets(bytes, carry)) {
-        const magic = String.fromCharCode(...packet.subarray(0, 8));
-        if (magic === 'OpusTags') continue;
-        if (magic === 'OpusHead') {
-          if (!decoder) {
-            decoder = new AudioDecoder({output, error: err => { if (!current.cancelled) status(`Playback error: ${err.message}`); }});
-            decoder.configure({codec: 'opus', sampleRate: 48000, numberOfChannels: 1, description: packet});
-          }
-          continue;
-        }
-        if (!decoder) throw new Error('Opus audio before its header');
-        const duration = opusDuration(packet);
-        decoder.decode(new EncodedAudioChunk({type: 'key', timestamp, duration, data: packet}));
-        timestamp += duration;
-      }
-    },
-    async finish() {
-      if (decoder?.state !== 'configured') return;
-      await decoder.flush();
-      decoder.close();
-    },
-    close() { if (decoder && decoder.state !== 'closed') decoder.close(); },
-  };
+  return createOpusPlayer(ctx, schedule, () => current.cancelled, err => status(`Playback error: ${err.message}`));
 }
 
 async function send(payload, userText) {

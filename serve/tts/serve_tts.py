@@ -496,6 +496,7 @@ class TTS:
     @api.get("/")
     def page(self):
         page = (ROOT / "index.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
+        page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
 
     @api.get("/v1/health")

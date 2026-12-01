@@ -587,6 +587,7 @@ class Chat:
     @api.get("/")
     def page(self):
         page = (ROOT / "chat.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
+        page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
 
     @api.get("/health")
