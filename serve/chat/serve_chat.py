@@ -12,6 +12,7 @@ import html
 import http.client
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -24,9 +25,11 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from scipy import signal
 from starlette.exceptions import HTTPException
 
 from caller_log import CallerLog
@@ -48,6 +51,7 @@ BACKEND_TIMEOUT = 120
 TTS_BUSY_WAIT = 20
 TTS_BUSY_STATUSES = (429, 503)
 TTS_SAMPLE_RATE = 24000  # OpenAI's pcm rate, for a TTS that doesn't send X-Sample-Rate
+PCM_SAMPLE_RATE = 16000
 # TTS response formats the page can play piece by piece; Opus is relayed as TTS's Ogg pages
 CODECS = ("pcm", "opus")
 POOL_IDLE_PER_ORIGIN = 8  # idle keep-alive connections kept per backend; more are closed
@@ -456,12 +460,40 @@ def finish(connection, response):
         response.read()
 
 
+class PCMResampler:
+    """Reduce PCM bandwidth with a causal filter whose state survives streamed pieces."""
+
+    def __init__(self, sample_rate):
+        self.sample_rate = min(sample_rate, PCM_SAMPLE_RATE)
+        common = math.gcd(sample_rate, self.sample_rate)
+        self.up, self.down = self.sample_rate // common, sample_rate // common
+        self.phase = 0
+        if self.up != self.down:
+            width = max(self.up, self.down)
+            self.taps = signal.firwin(20 * width + 1, 1 / width, window=("kaiser", 5.0)) * self.up
+            self.state = np.zeros(len(self.taps) - 1)
+
+    def feed(self, pcm):
+        if self.up == self.down:
+            return pcm
+        samples = np.frombuffer(pcm, dtype="<i2")
+        if not samples.size:
+            return b""
+        expanded = np.zeros(len(samples) * self.up)
+        expanded[:: self.up] = samples
+        filtered, self.state = signal.lfilter(self.taps, [1.0], expanded, zi=self.state)
+        output = filtered[self.phase :: self.down]
+        self.phase = (self.phase - len(expanded)) % self.down
+        return np.clip(np.rint(output), -32768, 32767).astype("<i2").tobytes()
+
+
 def stream_tts(turn, response, index, text, codec):
     """Forward each piece as an `audio` event, text on the first; False if the turn was cancelled.
 
     A `pcm` piece also has its length in seconds; an `opus` one is whole Ogg pages of one stream per chunk.
     """
     sample_rate = int(response.getheader("X-Sample-Rate") or TTS_SAMPLE_RATE)
+    resampler = PCMResampler(sample_rate) if codec == "pcm" else None
     part = 0
     for line in response:
         if turn.cancelled.is_set():
@@ -472,8 +504,14 @@ def stream_tts(turn, response, index, text, codec):
         if event["type"] == "speech.audio.delta":
             audio = {"type": "audio", "index": index, "part": part, "text": text if part == 0 else None}
             if codec == "pcm":
-                seconds = len(base64.b64decode(event["audio"])) / 2 / sample_rate
-                audio |= {"pcm": event["audio"], "sample_rate": sample_rate, "seconds": round(seconds, 2)}
+                assert resampler is not None
+                pcm = resampler.feed(base64.b64decode(event["audio"]))
+                seconds = len(pcm) / 2 / resampler.sample_rate
+                audio |= {
+                    "pcm": base64.b64encode(pcm).decode(),
+                    "sample_rate": resampler.sample_rate,
+                    "seconds": round(seconds, 2),
+                }
             else:
                 audio |= {"opus": event["audio"]}
             turn.emit(**audio)
