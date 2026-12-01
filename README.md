@@ -158,7 +158,7 @@ Two hooks wrap the talker's `generate` (the first codebook) at load time. `Qwen3
 
 ### Streaming
 
-A request with `stream_format` gets its audio about every second of speech as it is generated, instead of after the whole clip. Voice chat asks for `pcm` over SSE and plays it piece by piece.
+A request with `stream_format` gets its audio about every second of speech as it is generated, instead of after the whole clip. Voice chat asks for `opus` or `pcm` over SSE, as its page chooses, and plays it piece by piece.
 
 - `audio` streams the encoded bytes themselves (chunked, with `X-Sample-Rate`). `sse` sends `text/event-stream` events: a `speech.audio.delta` (base64 `audio`) per piece, then `speech.audio.done` with OpenAI's `usage` (text tokens in, codec frames out) plus this app's timings (`synthesis_seconds`, `first_audio_seconds`, `audio_seconds`, `rtf`, `token_limited`, `peak_cuda_gb`, `gain_db`, `clipped_samples`), or an `error` event.
 - The reply starts with the first piece, so a failure before it is still an error status. Later, SSE sends an `error` event and raw audio ends unfinished.
@@ -213,6 +213,7 @@ Mount it at its own route prefix, for example `route_prefix: /chat`, and open th
 - It holds no models, so a replica asks for one CPU (Serve's default) and no GPU, and runs in the system Python: its imports are the standard library, FastAPI, and Ray.
 - STT, the LLM, and TTS are URLs, so each can be this cluster's Serve apps, the Mac's llama.cpp, or anything else with the same API.
 - A turn is one streamed request that mostly waits on the backends, so a replica takes up to `CHAT_MAX_ONGOING_REQUESTS` turns at once instead of TTS's one.
+- The page's Audio setting picks the codec TTS speaks in, sent as `codec` with each `POST /api/chat`: Auto (the default) takes `opus` where the browser's WebCodecs `AudioDecoder` decodes Opus and `pcm` elsewhere; Opus and PCM force one. The replica relays Opus untouched, as `audio` events whose `opus` is base64 Ogg pages (one Ogg stream per sentence), so it never decodes or re-encodes; PCM events keep `pcm`, `sample_rate` and `seconds`. Opus cuts a reply's audio from 384 kb/s to about 33 kb/s before base64, which matters off the LAN. The page demuxes the Ogg pages itself, since browsers have no streaming Ogg player, and feeds one `AudioDecoder` per turn so sentences play back to back; each later sentence's 6.5 ms Opus pre-skip is played rather than trimmed. The reply's caption shows the codec and how much audio arrived. WAV and MP3 aren't offered: a streamed WAV is PCM with a header, and MP3 pads every piece, which gaps at the joins.
 - A client that disconnects cancels its turn: the replica shuts its in-flight STT, LLM, and TTS connections, so TTS stops synthesizing at the next frame.
 - Backend connections are kept alive and shared by a replica's turns, so STT calls and TTS sentences skip the TCP and TLS handshakes; through the homelab's HTTPS Gateway the handshake was ~28 of the ~33 ms each call cost. A connection is reused only after its response was read to the end, a pooled one the server has closed is replaced on the next request, and an interrupted turn's connections are closed, not pooled. The streamed LLM reply's connection is closed after `[DONE]`, since it is one call per turn.
 - The page header and `/health` show the image tag, which the build writes to `serve/VERSION`, shared by all the apps; it reads `dev` outside the image. TTS and STT report it the same way.
@@ -224,7 +225,7 @@ Mount it at its own route prefix, for example `route_prefix: /chat`, and open th
 | `CHAT_LLM_URL` | `http://localhost:8080/v1` | OpenAI-compatible base URL for streamed `/chat/completions` |
 | `CHAT_LLM_MODEL` | `qwen3.5-9b-q8-uncensored` | Model ID sent with each LLM request |
 | `CHAT_LLM_MAX_TOKENS` | `512` | Cap on each reply |
-| `CHAT_TTS_URL` | `http://localhost:5004/v1` | This image's TTS, including its `/v1` (`/health`, `/audio/voices`, `/audio/speech` as `pcm` over SSE) |
+| `CHAT_TTS_URL` | `http://localhost:5004/v1` | This image's TTS, including its `/v1` (`/health`, `/audio/voices`, `/audio/speech` as `pcm` or `opus` over SSE) |
 | `CHAT_VOICE` | unset | Voice for turns that name none; the page defaults to it, else to TTS's first voice |
 | `CHAT_SYSTEM_PROMPT` | short, spoken, same-language replies | Replaces the built-in system prompt |
 | `CHAT_STT_TOKEN`, `CHAT_LLM_TOKEN`, `CHAT_TTS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to that backend |

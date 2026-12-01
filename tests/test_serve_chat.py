@@ -342,6 +342,17 @@ def test_text_turn(client, backends):
     assert backends.sent("stt") == []
 
 
+def test_opus_turn(client, backends):
+    """Opus pieces are relayed as TTS sent them, without PCM's sample rate and length."""
+    events = chat(client, text="Hi", codec="opus")
+    audio = [e for e in events if e["type"] == "audio"]
+    assert [(e["index"], e["part"]) for e in audio] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert all(e["opus"] == base64.b64encode(b"\0\0" * 2400).decode() for e in audio)
+    assert not any({"pcm", "sample_rate", "seconds"} & e.keys() for e in audio)
+    assert [tts["response_format"] for tts in backends.sent("tts")] == ["opus", "opus"]
+    assert events[-1]["type"] == "done"
+
+
 def test_voice_and_language_follow_the_request(client, backends):
     backends.reply = ["你好。"]
     chat(client, text="你好吗", voice="alice")
@@ -418,6 +429,7 @@ def test_tts_without_an_event_stream_is_an_error(client, backends):
         (b'{"audio": "not base64!"}', "base64"),
         (b'{"text": "Hi", "history": "x"}', "history must be a list"),
         (b'{"text": "Hi", "voice": 3}', "Select a voice"),
+        (b'{"text": "Hi", "codec": "wav"}', "codec must be one of: pcm, opus"),
         (b'["Hi"]', "attribute"),
     ],
 )
@@ -446,7 +458,7 @@ def test_disconnect_cancels_backend_requests(backends, replica):
         events, first = [], asyncio.Event()
 
         async def consume():
-            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", []):
+            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", [], "pcm"):
                 events.append(json.loads(item))
                 if events[-1]["type"] == "audio":
                     first.set()
