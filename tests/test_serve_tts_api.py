@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -386,6 +387,49 @@ def test_stream_formats(voices_dir, no_cuda, tiny_decoder, response_format, medi
     else:  # MP3 and Opus add encoder delay and padding
         assert decoded == pytest.approx(samples, abs=2000)
         assert info.frames == pytest.approx(samples, abs=2000)
+
+
+def ogg_granule(data):
+    """The last granule position (48 kHz samples) in a run of whole Ogg pages."""
+    position, granule = 0, 0
+    while position < len(data):
+        assert data[position : position + 4] == b"OggS"
+        segments = data[position + 26]
+        granule = max(granule, struct.unpack_from("<q", data, position + 6)[0])
+        position += 27 + segments + sum(data[position + 27 : position + 27 + segments])
+    return granule
+
+
+def noise(seconds):
+    samples = np.random.default_rng(0).normal(0, 0.1, int(seconds * RATE))
+    return (np.clip(samples, -1, 1) * 32767).astype("<i2")
+
+
+def test_stream_opus_sends_each_piece():
+    """Each fed piece comes out in whole Ogg pages, short of at most a page (100 ms) and the packet in progress."""
+    encoder = serve_tts.StreamEncoder("opus", RATE)
+    piece = serve_tts.STREAM_FRAMES * RATE * 2 // 25  # 12.5 Hz codec frames
+    audio, data = noise(5), b""
+    for start in range(0, audio.size, piece):
+        data += encoder.feed(audio[start : start + piece].tobytes())
+        fed_ms = 1000 * min(start + piece, audio.size) / RATE
+        assert ogg_granule(data) / 48 >= fed_ms - 130
+    data += encoder.close()
+    assert sf.info(io.BytesIO(data)).frames == audio.size
+
+
+@pytest.mark.parametrize(("level", "target"), [(serve_tts.OPUS_COMPRESSION, 32), (0.5, 131)])
+@pytest.mark.parametrize("stream", [False, True])
+def test_opus_bitrate(monkeypatch, level, target, stream):
+    """Clips and streams follow OPUS_COMPRESSION; libopus's own default (~27 kb/s here) would not."""
+    monkeypatch.setattr(serve_tts, "OPUS_COMPRESSION", level)
+    audio = noise(10)
+    if stream:
+        encoder = serve_tts.StreamEncoder("opus", RATE)
+        data = encoder.feed(audio.tobytes()) + encoder.close()
+    else:
+        data = serve_tts.encode(audio.astype(np.float32) / 32767, RATE, "opus")[0]
+    assert 8 * len(data) / 10 / 1000 == pytest.approx(target, rel=0.12)  # VBR, plus Ogg pages when streamed
 
 
 @pytest.mark.parametrize("stream_format", ["audio", "sse"])

@@ -62,6 +62,11 @@ OPENAI_FORMATS = {
 STREAM_FORMATS = ("mp3", "opus", "wav", "pcm")
 # CBR (~80 kb/s): a stream has no Xing header, so readers misjudge a VBR one's length
 STREAM_MP3_COMPRESSION = 0.5
+# 32 kb/s: libsndfile's Opus bitrate is (1 - level) * 250 + 6 kb/s; its frames are always 20 ms
+OPUS_COMPRESSION = 0.896
+# libsndfile writes an Ogg page per 1 s of Opus by default, which held each streamed piece back until the next
+STREAM_OPUS_PAGE_MS = 100.0
+SFC_SET_OGG_PAGE_LATENCY = 0x1303  # sndfile.h; soundfile has no wrapper
 
 logger = logging.getLogger("ray.serve")
 api = FastAPI()
@@ -100,8 +105,9 @@ def encode(audio, sample_rate, response_format):
     if response_format == "pcm":
         return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes(), "audio/pcm"
     container, subtype, media_type = OPENAI_FORMATS[response_format]
+    extra = {"compression_level": OPUS_COMPRESSION} if subtype == "OPUS" else {}
     output = io.BytesIO()
-    sf.write(output, audio, sample_rate, format=container, subtype=subtype)
+    sf.write(output, audio, sample_rate, format=container, subtype=subtype, **extra)
     return output.getvalue(), media_type
 
 
@@ -122,10 +128,17 @@ class StreamEncoder:
             import soundfile as sf
 
             container, subtype, _ = OPENAI_FORMATS[response_format]
-            mp3 = container == "MP3"
-            extra = {"bitrate_mode": "CONSTANT", "compression_level": STREAM_MP3_COMPRESSION} if mp3 else {}
+            extra: dict[str, Any] = {}
+            if container == "MP3":
+                extra = {"bitrate_mode": "CONSTANT", "compression_level": STREAM_MP3_COMPRESSION}
+            elif subtype == "OPUS":
+                extra = {"compression_level": OPUS_COMPRESSION}
             self.buffer, self.sent = io.BytesIO(), 0
             self.file = sf.SoundFile(self.buffer, "w", sample_rate, 1, subtype, format=container, **extra)
+            if subtype == "OPUS":
+                # returns 0 whether or not it took; tests check the pages
+                latency = sf._ffi.new("double*", STREAM_OPUS_PAGE_MS)
+                sf._snd.sf_command(self.file._file, SFC_SET_OGG_PAGE_LATENCY, latency, sf._ffi.sizeof("double"))
 
     def feed(self, pcm):
         if self.file is None:
