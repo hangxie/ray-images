@@ -228,7 +228,7 @@ Mount it at its own route prefix, for example `route_prefix: /chat`, and open th
 | `CHAT_LLM_MAX_TOKENS` | `512` | Cap on each reply |
 | `CHAT_TTS_URL` | `http://localhost:5004/v1` | This image's TTS, including its `/v1` (`/health`, `/audio/voices`, `/audio/speech` as `pcm` or `opus` over SSE) |
 | `CHAT_VOICE` | unset | Voice for turns that name none; the page defaults to it, else to TTS's first voice |
-| `CHAT_SYSTEM_PROMPT` | short, spoken, same-language replies | Replaces the built-in system prompt |
+| `CHAT_SYSTEM_PROMPT` | short, spoken, same-language replies | Sets the deployment default. The page remembers a custom system prompt in this browser and sends it as `system_prompt` on each `POST /api/chat` turn. A blank or omitted prompt uses the default. The app appends its reply-language instruction to either prompt. |
 | `CHAT_STT_TOKEN`, `CHAT_LLM_TOKEN`, `CHAT_TTS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to that backend |
 | `CHAT_NUM_REPLICAS` | `1` | Replicas |
 | `CHAT_MAX_ONGOING_REQUESTS` | `16` | Turns (and page requests) a replica serves at once |

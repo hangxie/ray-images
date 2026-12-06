@@ -632,6 +632,10 @@ class Chat:
             voice = req.get("voice") or self.config["voice"]
             if not isinstance(voice, str) or not voice:
                 raise ValueError("Select a voice")
+            prompt = req.get("system_prompt", "")
+            if not isinstance(prompt, str):
+                raise ValueError("system_prompt must be a string")
+            prompt = prompt.strip() or self.config["system_prompt"]
             past = history(req.get("history", []))
             codec = req.get("codec", "pcm")
             if codec not in CODECS:
@@ -640,12 +644,12 @@ class Chat:
             return reply(400, {"error": str(exc)})
         turn = Turn(asyncio.get_running_loop(), self.config["tokens"], self.pool)
         return StreamingResponse(
-            self.converse(turn, started, audio, text, voice, past, codec),
+            self.converse(turn, started, audio, text, voice, past, codec, prompt),
             media_type="application/x-ndjson; charset=utf-8",
             headers={"Cache-Control": "no-store"},
         )
 
-    async def converse(self, turn, started, audio, text, voice, past, codec):
+    async def converse(self, turn, started, audio, text, voice, past, codec, prompt):
         """The turn's events, ending with `done`; Serve cancels this when the client disconnects."""
         timings, finished = {}, False
         try:
@@ -668,7 +672,7 @@ class Chat:
             reply_in = reply_language(text, detected)
             language = reply_in if reply_in in await asyncio.to_thread(self.tts_languages) else "auto"
             messages = [
-                {"role": "system", "content": system_prompt(self.config["system_prompt"], reply_in)},
+                {"role": "system", "content": system_prompt(prompt, reply_in)},
                 *past,
                 {"role": "user", "content": text},
             ]

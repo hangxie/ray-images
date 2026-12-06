@@ -9,6 +9,7 @@
   header { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; position: sticky; top: 0; z-index: 1; background: white; padding: .5rem 0; border-bottom: 1px solid #e2e8f0; }
   h1 { font-size: 1.3rem; margin: 0 auto 0 0; }
   #version { font-size: .75rem; font-weight: normal; color: #64748b; }
+  #prompt { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; font: inherit; }
   #log { margin: 1rem 0; display: flex; flex-direction: column; gap: .5rem; min-height: 40vh; }
   .msg { padding: .5rem .75rem; border-radius: .6rem; max-width: 85%; white-space: pre-wrap; }
   .user { align-self: flex-end; background: #dbeafe; }
@@ -36,6 +37,10 @@
   <button id="handsfree" type="button">Hands-free: off</button>
   <button id="clear" type="button">New conversation</button>
 </header>
+<details>
+  <summary>System prompt</summary>
+  <textarea id="prompt" aria-label="System prompt" rows="3" placeholder="Leave blank to use the server default"></textarea>
+</details>
 <div id="log"></div>
 <button id="talk" type="button">Start</button>
 <div id="meter"><div id="level"></div></div>
@@ -77,6 +82,8 @@ async function loadVoices() {
     for (const v of body.voices) $('voice').append(new Option(v, v, false, v === (saved || body.default)));
   } catch (err) { status(`Voices unavailable: ${err.message}`); }
 }
+$('prompt').value = localStorage.getItem('chatSystemPrompt') || '';
+$('prompt').oninput = () => localStorage.setItem('chatSystemPrompt', $('prompt').value);
 $('voice').onchange = () => localStorage.setItem('voice', $('voice').value);
 $('codec').value = localStorage.getItem('codec') || 'auto';
 $('codec').onchange = () => localStorage.setItem('codec', $('codec').value);
@@ -256,7 +263,7 @@ async function send(payload, userText) {
   let playing = Promise.resolve();
   try {
     const res = await fetch('api/chat', {method: 'POST', signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({...payload, history, voice: $('voice').value, codec})});
+      body: JSON.stringify({...payload, history, voice: $('voice').value, system_prompt: $('prompt').value, codec})});
     if (!res.ok) throw new Error((await res.json()).error);
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let pending = '';
@@ -346,8 +353,8 @@ $('talk').addEventListener('pointerdown', e => { e.preventDefault(); pressTalk()
 $('talk').addEventListener('pointerup', releaseTalk);
 $('talk').addEventListener('pointercancel', releaseTalk);
 $('talk').addEventListener('pointerleave', releaseTalk);
-document.addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && document.activeElement !== $('text')) { e.preventDefault(); pressTalk(); } });
-document.addEventListener('keyup', e => { if (e.code === 'Space' && document.activeElement !== $('text')) releaseTalk(); });
+document.addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && !e.target.matches('input, textarea, summary')) { e.preventDefault(); pressTalk(); } });
+document.addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.matches('input, textarea, summary')) releaseTalk(); });
 $('typed').onsubmit = async e => {
   e.preventDefault();
   const text = $('text').value.trim();

@@ -97,7 +97,11 @@ function load(opus) {
   const page = load('supported');
   await settle();
   check(page.elements.codec.value === 'auto', 'the codec defaults to Auto');
+  page.elements.prompt.value = 'Keep it brief.';
+  page.elements.prompt.oninput();
   await page.say(turns.opus);
+  check(page.requests[0].system_prompt === 'Keep it brief.', 'the page sends the edited system prompt');
+  check(page.context.localStorage.getItem('chatSystemPrompt') === 'Keep it brief.', 'the browser remembers the prompt');
   check(page.requests[0].codec === 'opus', 'Auto asks for Opus where WebCodecs decodes it');
   const [decoder] = page.decoders;
   check(page.decoders.length === 1 && decoder.config.codec === 'opus' && decoder.config.sampleRate === 48000

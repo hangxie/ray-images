@@ -382,14 +382,14 @@ def test_opus_turn(client, backends):
 
 def test_voice_and_language_follow_the_request(client, backends):
     backends.reply = ["你好。"]
-    chat(client, text="你好吗", voice="alice")
+    chat(client, text="你好吗", voice="alice", system_prompt="Ask questions.")
     (llm,) = backends.sent("llm")
-    assert llm["messages"][0]["content"].endswith("reply in Chinese.")
+    assert llm["messages"][0]["content"] == serve_chat.system_prompt("Ask questions.", "chinese")
     assert [(t["voice"], t["language"]) for t in backends.sent("tts")] == [("alice", "chinese")]
 
 
 def test_audio_turn(client, backends):
-    events = chat(client, audio=WAV)
+    events = chat(client, audio=WAV, system_prompt="   ")
     assert events[0] == {"type": "transcript", "text": "Hello.", "language": "english", "seconds": events[0]["seconds"]}
     assert events[-1]["type"] == "done" and "stt" in events[-1]["timings"]
     (stt,) = backends.sent("stt")
@@ -397,7 +397,7 @@ def test_audio_turn(client, backends):
     assert base64.b64decode(WAV) in stt
     (llm,) = backends.sent("llm")
     assert llm["messages"][-1] == {"role": "user", "content": "Hello."}
-    assert llm["messages"][0]["content"].endswith("reply in English.")
+    assert llm["messages"][0]["content"] == serve_chat.system_prompt("Be brief.", "english")
     assert {t["language"] for t in backends.sent("tts")} == {"english"}
 
 
@@ -455,6 +455,7 @@ def test_tts_without_an_event_stream_is_an_error(client, backends):
         (b'{"text": "  "}', "Send audio or text"),
         (b'{"audio": "not base64!"}', "base64"),
         (b'{"text": "Hi", "history": "x"}', "history must be a list"),
+        (b'{"text": "Hi", "system_prompt": 3}', "system_prompt must be a string"),
         (b'{"text": "Hi", "voice": 3}', "Select a voice"),
         (b'{"text": "Hi", "codec": "wav"}', "codec must be one of: pcm, opus"),
         (b'["Hi"]', "attribute"),
@@ -485,7 +486,7 @@ def test_disconnect_cancels_backend_requests(backends, replica):
         events, first = [], asyncio.Event()
 
         async def consume():
-            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", [], "pcm"):
+            async for item in replica.converse(turn, time.perf_counter(), None, "Hi", "bob", [], "pcm", "Be brief."):
                 events.append(json.loads(item))
                 if events[-1]["type"] == "audio":
                     first.set()
