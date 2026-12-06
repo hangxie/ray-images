@@ -39,7 +39,8 @@
 </header>
 <details>
   <summary>System prompt</summary>
-  <textarea id="prompt" aria-label="System prompt" rows="3" placeholder="Leave blank to use the server default"></textarea>
+  <textarea id="prompt" aria-label="System prompt" aria-describedby="prompt-note" rows="3" placeholder="Leave blank to use the server default"></textarea>
+  <small id="prompt-note">Changes apply to your next message. Choose <strong>New conversation</strong> to start fresh without earlier messages.</small>
 </details>
 <div id="log"></div>
 <button id="talk" type="button">Start</button>
