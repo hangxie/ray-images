@@ -3,6 +3,7 @@
 *
 !scripts/prune_flashinfer_cache.py
 !docker/vllm/whisper.patch
+!docker/vllm/verbose-eos.patch
 !serve/common/
 !serve/chat/
 !serve/meeting/

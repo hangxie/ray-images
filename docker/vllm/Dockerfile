@@ -69,7 +69,13 @@ COPY --chown=ray:users docker/vllm/whisper.patch /tmp/whisper.patch
 RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && patch --batch --forward --fuzz=0 -p1 < /tmp/whisper.patch \
     && rm /tmp/whisper.patch
-RUN python3 -m compileall -q "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/vllm_omni" \
+# verbose_json returns 500 when Whisper emits only EOS; vllm-project/vllm#58493, unmerged as of 0.34.0.
+COPY --chown=ray:users docker/vllm/verbose-eos.patch /tmp/verbose-eos.patch
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && patch --batch --forward --fuzz=0 -p1 < /tmp/verbose-eos.patch \
+    && rm /tmp/verbose-eos.patch
+RUN purelib="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && python3 -m compileall -q "${purelib}/vllm_omni" "${purelib}/vllm/entrypoints/speech_to_text/base/serving.py" \
     && pip check
 
 # Last, so a new version only changes image metadata and keeps the build cache
