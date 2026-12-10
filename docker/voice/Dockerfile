@@ -19,6 +19,12 @@ RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH
     && pip check \
     && python -c "import torch, silero_vad, soundfile as sf; assert torch.version.cuda is None; assert 'OPUS' in sf.available_subtypes('OGG'); silero_vad.load_silero_vad()"
 
+# CPU reference encoding for Omni's prebuilt voice profiles.
+ARG QWEN_TTS_VERSION=0.1.1
+RUN pip install "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" "qwen-tts==${QWEN_TTS_VERSION}" \
+    && pip check \
+    && python3 -c "import sys; sys.modules['pyarrow'] = None; from qwen_tts import Qwen3TTSModel; import torch; assert torch.version.cuda is None"
+
 COPY --chown=ray:users serve/common/ /home/ray/serve/common/
 COPY --chown=ray:users serve/chat/ /home/ray/serve/chat/
 COPY --chown=ray:users serve/meeting/ /home/ray/serve/meeting/

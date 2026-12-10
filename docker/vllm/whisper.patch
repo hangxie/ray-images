@@ -1,0 +1,189 @@
+diff --git a/vllm_omni/config/pipeline_registry.py b/vllm_omni/config/pipeline_registry.py
+index 11b55e2..ea9fe90 100644
+--- a/vllm_omni/config/pipeline_registry.py
++++ b/vllm_omni/config/pipeline_registry.py
+@@ -150,6 +150,7 @@ from vllm_omni.model_executor.models.wan2_2.pipeline import (
+     WAN2_2_PIPELINE,
+     WAN2_2_TI2V_PIPELINE,
+ )
++from vllm_omni.model_executor.models.whisper.pipeline import WHISPER_PIPELINE
+ from vllm_omni.model_executor.models.yue2.pipeline import YUE2_PIPELINE
+
+ logger = init_logger(__name__)
+@@ -262,6 +263,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
+     "wan2_2_eg": WAN2_2_EG_PIPELINE,
+     "wan2_2_egd": WAN2_2_EGD_PIPELINE,
+     "wan2_2_ti2v": WAN2_2_TI2V_PIPELINE,
++    "whisper": WHISPER_PIPELINE,
+     "yue2": YUE2_PIPELINE,
+ }
+
+diff --git a/vllm_omni/deploy/whisper.yaml b/vllm_omni/deploy/whisper.yaml
+new file mode 100644
+index 0000000..febb623
+--- /dev/null
++++ b/vllm_omni/deploy/whisper.yaml
+@@ -0,0 +1,20 @@
++# Whisper ASR deploy: single-stage encoder-decoder speech-to-text.
++pipeline: whisper
++model_runner: v2
++async_chunk: false
++enable_prefix_caching: false
++
++stages:
++  - stage_id: 0
++    devices: "0"
++    tensor_parallel_size: 1
++    max_num_seqs: 1
++    max_model_len: 448
++    gpu_memory_utilization: 0.83
++    max_num_batched_tokens: 2048
++    enforce_eager: true
++    default_sampling_params:
++      temperature: 0.0
++      top_p: 1.0
++      top_k: -1
++      max_tokens: 440
+diff --git a/vllm_omni/engine/async_engine_utils.py b/vllm_omni/engine/async_engine_utils.py
+index 0b27c9c..880e632 100644
+--- a/vllm_omni/engine/async_engine_utils.py
++++ b/vllm_omni/engine/async_engine_utils.py
+@@ -55,6 +55,21 @@ def scope_stage_replica_mm_uuids(
+     if not isinstance(prompt, dict):
+         return prompt
+
++    if "encoder_prompt" in prompt:
++        enc_prompt = prompt.get("encoder_prompt")
++        scoped_enc = scope_stage_replica_mm_uuids(
++            enc_prompt,
++            stage_id=stage_id,
++            replica_id=replica_id,
++            model_id=model_id,
++            mm_hasher_algorithm=mm_hasher_algorithm,
++        )
++        if scoped_enc is enc_prompt:
++            return prompt
++        scoped_prompt = dict(prompt)
++        scoped_prompt["encoder_prompt"] = scoped_enc
++        return scoped_prompt
++
+     mm_data = prompt.get("multi_modal_data")
+     if not isinstance(mm_data, dict) or not mm_data:
+         return prompt
+diff --git a/vllm_omni/engine/async_omni_engine.py b/vllm_omni/engine/async_omni_engine.py
+index ef563a7..a58e032 100644
+--- a/vllm_omni/engine/async_omni_engine.py
++++ b/vllm_omni/engine/async_omni_engine.py
+@@ -175,7 +175,14 @@ class AsyncOmniEngine(OmniEngineBase):
+
+         stage0_pool = stage_pools[0]
+         prompts = prompt if isinstance(prompt, list) else [prompt]
+-        if not any(isinstance(p, dict) and p.get("multi_modal_data") for p in prompts):
++        if not any(
++            isinstance(p, dict)
++            and (
++                p.get("multi_modal_data")
++                or (isinstance(p.get("encoder_prompt"), dict) and p["encoder_prompt"].get("multi_modal_data"))
++            )
++            for p in prompts
++        ):
+             return None, prompt
+
+         if requested_replica_id is not None:
+diff --git a/vllm_omni/engine/omni_engine_base.py b/vllm_omni/engine/omni_engine_base.py
+index 56fdb05..0589b9d 100644
+--- a/vllm_omni/engine/omni_engine_base.py
++++ b/vllm_omni/engine/omni_engine_base.py
+@@ -83,7 +83,9 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
+     """Derive serving tasks from the deployed topology without loading model weights."""
+     tasks: set[str] = set()
+     for stage in stage_configs:
+-        if stage.is_comprehension:
++        if stage.model_config.model_arch == "WhisperForConditionalGeneration" and stage.final_output:
++            tasks.add("transcription")
++        elif stage.is_comprehension:
+             tasks.add("generate")
+         if not stage.final_output:
+             continue
+diff --git a/vllm_omni/model_executor/models/whisper/__init__.py b/vllm_omni/model_executor/models/whisper/__init__.py
+new file mode 100644
+index 0000000..157bd48
+--- /dev/null
++++ b/vllm_omni/model_executor/models/whisper/__init__.py
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++from .pipeline import WHISPER_PIPELINE
++
++__all__ = ["WHISPER_PIPELINE"]
+diff --git a/vllm_omni/model_executor/models/whisper/pipeline.py b/vllm_omni/model_executor/models/whisper/pipeline.py
+new file mode 100644
+index 0000000..7aa5996
+--- /dev/null
++++ b/vllm_omni/model_executor/models/whisper/pipeline.py
+@@ -0,0 +1,31 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++"""Whisper ASR pipeline topology (frozen)."""
++
++from vllm_omni.config.stage_config import (
++    PipelineConfig,
++    StageExecutionType,
++    StagePipelineConfig,
++)
++
++WHISPER_PIPELINE = PipelineConfig(
++    model_type="whisper",
++    model_arch="WhisperForConditionalGeneration",
++    hf_architectures=("WhisperForConditionalGeneration",),
++    default_deploy_config_name="whisper.yaml",
++    stages=(
++        StagePipelineConfig(
++            stage_id=0,
++            model_stage="whisper",
++            execution_type=StageExecutionType.LLM_AR,
++            input_sources=(),
++            final_output=True,
++            final_output_type="text",
++            owns_tokenizer=True,
++            requires_multimodal_data=True,
++            engine_output_type="text",
++            model_arch="WhisperForConditionalGeneration",
++            sampling_constraints={"detokenize": True},
++        ),
++    ),
++)
+diff --git a/vllm_omni/worker_v2/model_states/__init__.py b/vllm_omni/worker_v2/model_states/__init__.py
+index be42217..a5beabd 100644
+--- a/vllm_omni/worker_v2/model_states/__init__.py
++++ b/vllm_omni/worker_v2/model_states/__init__.py
+@@ -50,6 +50,10 @@ def init_omni_model_state(
+     if factory is not None:
+         return factory(vllm_config, encoder_cache, device)
+     model_config = getattr(vllm_config, "model_config", None)
++    if isinstance(model_config, OmniModelConfig) and model_config.model_arch == "WhisperForConditionalGeneration":
++        from vllm_omni.worker_v2.model_states.whisper import OmniWhisperModelState
++
++        return OmniWhisperModelState(vllm_config, model, encoder_cache, device)
+     # get_model_state_cls and create_mrv2_model_state already name the state.
+     # Drama 3's factory returns NPUFishOmniModelState on NPU; replacing it with
+     # the generic hybrid state drops Ascend attention metadata and the NPU
+diff --git a/vllm_omni/worker_v2/model_states/whisper.py b/vllm_omni/worker_v2/model_states/whisper.py
+new file mode 100644
+index 0000000..d39af91
+--- /dev/null
++++ b/vllm_omni/worker_v2/model_states/whisper.py
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: Apache-2.0
++from vllm.v1.worker.gpu.model_states.encoder_decoder import EncoderDecoderModelState
++from vllm.v1.worker.gpu.model_states.interface import ModelState
++
++from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
++
++
++class OmniWhisperModelState(EncoderDecoderModelState, OmniModelState):
++    """Keep cross-attention inputs and metadata alongside Omni request lifecycle hooks."""
++
++    # Dummy decoder steps take token IDs just like native encoder-decoder steps.
++    dummy_inputs_embeds = ModelState.dummy_inputs_embeds

@@ -64,6 +64,14 @@ RUN pip install "brotli>=1.2" \
     && pip check \
     && rm -rf /home/ray/.cache /tmp/* /var/tmp/*
 
+# Whisper pipeline adapted from vllm-project/vllm-omni#9677 for the 0.34 V2 runner.
+COPY --chown=ray:users docker/vllm/whisper.patch /tmp/whisper.patch
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && patch --batch --forward --fuzz=0 -p1 < /tmp/whisper.patch \
+    && rm /tmp/whisper.patch
+RUN python3 -m compileall -q "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/vllm_omni" \
+    && pip check
+
 # Last, so a new version only changes image metadata and keeps the build cache
 ARG VERSION=dev
 LABEL org.opencontainers.image.version="${VERSION}"

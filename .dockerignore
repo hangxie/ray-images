@@ -2,6 +2,7 @@
 # out of the build context
 *
 !scripts/prune_flashinfer_cache.py
+!docker/vllm/whisper.patch
 !serve/common/
 !serve/chat/
 !serve/meeting/

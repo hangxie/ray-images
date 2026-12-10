@@ -42,6 +42,18 @@ vllm serve /mnt/models/Qwen/Qwen3-TTS-12Hz-0.6B-Base --omni --served-model-name 
   --stage-overrides '{"0":{"gpu_memory_utilization":0.62,"max_model_len":2048,"max_num_seqs":1,"enforce_eager":true},"1":{"gpu_memory_utilization":0.25,"max_num_seqs":1,"enforce_eager":true}}'
 ```
 
+RC2 adds a single-stage Whisper pipeline to Omni 0.34.0, adapted for Model Runner V2 from [upstream PR #9677](https://github.com/vllm-project/vllm-omni/pull/9677). Its deploy configuration selects eager execution, one concurrent sequence, 2,048 batched tokens and 83% GPU memory utilization for the 6 GiB card. Launch it with the model directory mounted and send a recording to check language detection and segment timestamps.
+
+```bash
+vllm serve /mnt/models/openai/whisper-large-v3-turbo --omni --host 0.0.0.0 --port 8111 --served-model-name whisper --dtype float16
+```
+
+```bash
+curl --fail-with-body http://localhost:8111/v1/audio/transcriptions -F model=whisper -F file=@speech.wav -F response_format=verbose_json -F 'timestamp_granularities[]=segment'
+```
+
+Use the matching `ray-voice` image for the CPU voice preparation step. It includes `qwen-tts==0.1.1` for the [homelab encoder](https://github.com/hangxie/homelab/pull/344), which converts reference audio and transcripts into Omni profiles.
+
 Register named voices and their reference transcripts on the Omni server before using voice chat. The standalone recorder and TTS playground have been retired. The engine endpoints accept OpenAI-style transcription and speech requests directly.
 
 The base is the slim `rayproject/ray:2.59.0-py312-cpu` image, with no CUDA toolkit. torch brings its CUDA runtime as pip wheels, and the NVIDIA container toolkit mounts the driver. `gcc` is installed because Triton compiles small launcher stubs at runtime.
