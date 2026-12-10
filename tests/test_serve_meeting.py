@@ -190,6 +190,26 @@ def test_stream_transcribes_pieces_with_context(client, replica):
     assert prompts == [("", None), ("Piece 1.", "fr"), ("Piece 1. Piece 2.", "fr")]
 
 
+@pytest.mark.parametrize(("text", "kept"), [("word " * 200, 399), ("今天天气很好。" * 100, 133)])
+def test_context_keeps_the_end_that_fits_a_whisper_prompt(text, kept):
+    tail = serve_meeting.context_tail(text.strip())
+    assert len(tail) == kept and text.strip().endswith(tail)
+    assert len(tail.encode()) <= serve_meeting.CONTEXT_BYTES
+
+
+def test_stream_context_stays_within_the_prompt_limit(client, replica):
+    prompts = []
+
+    async def transcribe(audio, language, prompt="", **_):
+        prompts.append(prompt)
+        return [(0.0, len(audio) / 16000, "很长的会议记录。" * 30)], "zh"
+
+    replica.transcribe = transcribe
+    stream(client, np.concatenate([speech(5.5), silence(3.0), speech(5.5), silence(3.0), speech(1.0)]))
+    assert len(prompts) == 3 and prompts[0] == ""
+    assert all(0 < len(p.encode()) <= serve_meeting.CONTEXT_BYTES for p in prompts[1:])
+
+
 def test_stream_previews_the_piece_being_spoken(client, replica, monkeypatch):
     monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1.0)
     seen = []
@@ -222,6 +242,21 @@ def test_stream_skips_empty_text(client, replica):
 
     replica.transcribe = empty
     assert stream(client, speech(1.0)) == [{"type": "done"}]
+
+
+def test_stream_retries_an_empty_turn_with_a_shorter_prompt(client, replica):
+    first, prompts = " ".join(["Word"] * 40) + ".", []
+
+    async def transcribe(audio, language, prompt="", **_):
+        prompts.append(prompt)
+        if len(prompt.encode()) > serve_meeting.RETRY_BYTES:
+            return [], "en"  # Whisper ending at once after a long prompt
+        return [(0.0, len(audio) / 16000, "Recovered." if prompt else first)], "en"
+
+    replica.transcribe = transcribe
+    events = stream(client, np.concatenate([speech(5.5), silence(3.0), speech(1.0)]))
+    assert [e["text"] for e in events if e["type"] == "segment"] == [first, "Recovered."]
+    assert prompts == ["", first, serve_meeting.context_tail(first, serve_meeting.RETRY_BYTES)]
 
 
 def test_stream_reports_failed_pieces_and_goes_on(client, replica):
@@ -290,12 +325,12 @@ def test_stream_speaker_turns(client, replica):
     calls = []
 
     async def transcribe(audio, language, prompt="", **_):
-        calls.append(audio.size)
-        return [(0.0, 1.5, "Hello there,"), (1.5, 3.0, "no you.")], "en"
+        calls.append((audio.size, prompt))
+        return [(0.0, audio.size / 16000, "Hello there," if len(calls) == 1 else "no you.")], "en"
 
     replica.diarizer, replica.transcribe = TwoTurns(), transcribe
     first, second, done = stream(client, speech(3))
-    assert calls == [48000]  # Whisper hears the whole piece once
+    assert calls == [(24000, ""), (24000, "Hello there,")]  # one request per turn, prompted with the text before it
     assert (first["text"], first["start"], first["end"], first["speaker"], first["overlap"]) == (
         "Hello there,",
         0,
@@ -312,6 +347,18 @@ def test_stream_speaker_turns(client, replica):
     )
     assert first["paragraph"] and not second["paragraph"]
     assert done == {"type": "done"}
+
+
+def test_speaker_parts_join_short_turns_and_repeats():
+    a, b = {"speaker": 1, "overlap": False}, {"speaker": 2, "overlap": False}
+    audio = np.zeros(64000, dtype=np.float32)
+    # 0.25 s of b between two turns of a joins the turn before it; a's two turns then become one.
+    parts = serve_meeting.speaker_parts(audio, [(0, 16000, a), (16000, 20000, b), (20000, 40000, a), (40000, 64000, b)])
+    assert [(offset, part.size, labels) for offset, part, labels in parts] == [(0, 40000, a), (40000, 24000, b)]
+    # A short first turn takes the labels of the longer turn it joins.
+    parts = serve_meeting.speaker_parts(audio, [(0, 4000, a), (4000, 64000, b)])
+    assert [(offset, part.size, labels) for offset, part, labels in parts] == [(0, 64000, b)]
+    assert [(o, p.size, labels) for o, p, labels in serve_meeting.speaker_parts(audio, None)] == [(0, 64000, {})]
 
 
 def test_stream_without_speakers_when_analysis_fails(client, replica):

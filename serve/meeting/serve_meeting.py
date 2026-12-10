@@ -26,6 +26,12 @@ VERSION_FILE = ROOT.parent / "VERSION"  # written by the image build, shared by 
 VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "dev"
 SAMPLE_RATE = 16000
 PARTIAL_SECONDS = 1.0
+# Whisper's decoder holds 448 tokens, prompt included. English and Mandarin stay under 0.45 tokens per UTF-8 byte,
+# so 400 bytes keeps the prompt under half of that and leaves room for a 30 s piece's text.
+CONTEXT_BYTES = 400
+# Whisper sometimes ends at once after a long prompt, though the audio is speech; the retry sends this much of it.
+RETRY_BYTES = 100
+MIN_TURN_SECONDS = 0.5
 
 logger = logging.getLogger("ray.serve")
 api = FastAPI()
@@ -48,13 +54,18 @@ def reply(status, body, media_type="application/json"):
     return Response(body, status, headers=headers, media_type=media_type)
 
 
+def context_tail(text, limit=CONTEXT_BYTES):
+    """The end of `text` that fits `limit` bytes of a Whisper prompt, without a split character at its start."""
+    return text.encode()[-limit:].decode(errors="ignore").lstrip()
+
+
 def settings():
     """Replica settings, read on the head and passed through bind()."""
     env = os.environ.get
     return {
         "segmentation": env("MEETING_SEGMENTATION_MODEL"),
         "verification": env("MEETING_VERIFICATION_MODEL"),
-        "speaker_threshold": float(env("MEETING_SPEAKER_THRESHOLD", "0.35")),
+        "speaker_threshold": float(env("MEETING_SPEAKER_THRESHOLD", "0.5")),
         "stt_url": env("MEETING_STT_URL", "http://localhost:8000/v1").rstrip("/"),
         "stt_token": env("MEETING_STT_TOKEN", ""),  # sent as `Authorization: Bearer`; empty sends none
     }
@@ -64,12 +75,22 @@ def auth(token):
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-def speaker_labels(start, end, turns):
-    """The CPU speaker turn with the most audio in this Whisper segment."""
+def speaker_parts(audio, turns):
+    """(offset, audio, labels) to transcribe: one per speaker turn, or the whole piece without turns.
+
+    A turn under MIN_TURN_SECONDS is too short for Whisper alone; it joins its neighbour and the longer one's labels.
+    """
     if not turns:
-        return {}
-    start, end = start * SAMPLE_RATE, end * SAMPLE_RATE
-    return max(turns, key=lambda turn: min(end, turn[1]) - max(start, turn[0]))[2]
+        return [(0, audio, {})]
+    shortest = MIN_TURN_SECONDS * SAMPLE_RATE
+    parts: list[tuple[int, int, dict]] = []
+    for start, end, labels in turns:
+        if parts and (end - start < shortest or parts[-1][1] - parts[-1][0] < shortest or parts[-1][2] == labels):
+            first, last, kept = parts.pop()
+            parts.append((first, end, kept if last - first >= end - start else labels))
+        else:
+            parts.append((start, end, labels))
+    return [(start, audio[start:end], labels) for start, end, labels in parts]
 
 
 class Segmenter:
@@ -239,7 +260,7 @@ class Meeting:
         profiles: list[np.ndarray] = []
 
         async def speakers(diarizer, audio):
-            try:  # on CPU, alongside Whisper on the GPU
+            try:  # on CPU
                 return await asyncio.to_thread(diarizer.turns, audio, profiles)
             except Exception:
                 logger.exception("Speaker analysis failed; the piece goes unlabelled")
@@ -248,35 +269,33 @@ class Meeting:
         async def transcriber():
             while (piece := await pieces.get()) is not None:
                 counts["pieces"] += 1
-                audio = piece["audio"]
                 started = time.perf_counter()
-                turns = asyncio.create_task(speakers(self.diarizer, audio)) if self.diarizer else None
-                try:
-                    # Transcribe across speaker changes to preserve the surrounding speech.
-                    segments, found = await self.transcribe(audio, state["language"], state["context"], timed=True)
-                except Exception as exc:
-                    logger.exception("Transcription failed")
-                    await websocket.send_json({"type": "error", "message": str(exc)})
-                    continue
-                finally:
-                    found_turns = await turns if turns is not None else None
-                elapsed = time.perf_counter() - started
-                text = " ".join(text.strip() for _, _, text in segments).strip()
-                if not text:
-                    continue
-                state["language"], state["context"] = found, f"{state['context']} {text}".strip()[-2000:]
+                turns = await speakers(self.diarizer, piece["audio"]) if self.diarizer else None
                 paragraph = piece["paragraph"]
-                for start, end, run_text in segments:
-                    labels = speaker_labels(start, end, found_turns)
-                    event = {
-                        "type": "segment",
-                        "start": round(piece["start"] + start, 2),
-                        "end": round(piece["start"] + end, 2),
-                    }
-                    event |= {"text": run_text, "language": LANGUAGES.get(found, found), "paragraph": paragraph}
-                    await websocket.send_json({**event, **labels, "seconds": round(elapsed, 2)})
-                    counts["segments"] += 1
-                    paragraph = False
+                # One Whisper request per speaker turn, so text never spans a change of speaker; the prompt carries
+                # the words before it.
+                for offset, audio, labels in speaker_parts(piece["audio"], turns):
+                    try:
+                        segments, found = await self.transcribe(audio, state["language"], state["context"], timed=True)
+                        short = context_tail(state["context"] or "", RETRY_BYTES)
+                        if not any(t for _, _, t in segments) and short != state["context"]:
+                            segments, found = await self.transcribe(audio, state["language"], short, timed=True)
+                    except Exception as exc:
+                        logger.exception("Transcription failed")
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                        continue
+                    elapsed = time.perf_counter() - started
+                    text = " ".join(text.strip() for _, _, text in segments).strip()
+                    if not text:
+                        continue
+                    state["language"], state["context"] = found, context_tail(f"{state['context']} {text}".strip())
+                    begin = piece["start"] + offset / SAMPLE_RATE
+                    for start, end, run_text in segments:
+                        event = {"type": "segment", "start": round(begin + start, 2), "end": round(begin + end, 2)}
+                        event |= {"text": run_text, "language": LANGUAGES.get(found, found), "paragraph": paragraph}
+                        await websocket.send_json({**event, **labels, "seconds": round(elapsed, 2)})
+                        counts["segments"] += 1
+                        paragraph = False
 
         async def preview(current):
             try:

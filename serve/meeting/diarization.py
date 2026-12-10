@@ -45,7 +45,7 @@ def match(vector, seconds, profiles, excluded, threshold, new_seconds):
 
 
 class Diarizer:
-    def __init__(self, segmentation, verification, threshold=0.35, new_seconds=2.0):
+    def __init__(self, segmentation, verification, threshold=0.5, new_seconds=2.0):
         import onnxruntime as ort  # type: ignore[import-untyped]
 
         def session(path, threads):
