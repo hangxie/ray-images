@@ -1,7 +1,7 @@
 # hangxie/ray-vllm: Ray with vLLM, for the LLM cluster. Built from the repository root (`make build-vllm`).
-# Upstream versions: Ray pins the vLLM version it supports, so bump these together
+# Use the same release of vLLM and Omni for both speech engines.
 ARG RAY_VERSION=2.59.0
-ARG VLLM_VERSION=0.27.0
+ARG VLLM_VERSION=0.34.0
 
 # Use the slim CPU Ray image (no "-extra", no CUDA toolkit) as the foundation. torch ships its own
 # CUDA runtime as pip wheels and the driver (libcuda) is mounted by the NVIDIA container toolkit.
@@ -25,7 +25,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 USER root
 # gcc + libc6-dev: Triton compiles its launcher stubs with the host C compiler at runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git-lfs gcc libc6-dev \
+    && apt-get install -y --no-install-recommends git-lfs gcc libc6-dev ffmpeg libsndfile1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*
 
@@ -34,9 +34,9 @@ USER ray
 # resolve Ray's Prometheus exporter too, so vLLM keeps its OpenTelemetry dependencies compatible.
 # Check package consistency and Triton's compiler headers; clean pip/tmp caches afterwards.
 RUN pip install --upgrade pip \
-    && pip install "vllm[runai]==${VLLM_VERSION}" "scipy>=1.14.0" opentelemetry-exporter-prometheus \
+    && pip install "vllm[audio,runai]==${VLLM_VERSION}" "vllm-omni==${VLLM_VERSION}" "ray==${RAY_VERSION}" "scipy>=1.14.0" opentelemetry-exporter-prometheus "pyOpenSSL>=26.1" \
     && pip check \
-    && python3 -c "import vllm, runai_model_streamer, runai_model_streamer_s3; print('vLLM version:', vllm.__version__)" \
+    && python3 -c "import sys; sys.modules['pyarrow'] = None; import ray.serve, vllm_omni, vllm, runai_model_streamer, runai_model_streamer_s3; print('vLLM version:', vllm.__version__)" \
     && printf '#include <Python.h>\n#include <dlfcn.h>\n#include <stdio.h>\n#include "cuda.h"\n' \
        | gcc -fsyntax-only -x c - \
          -I"$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["include"])')" \
@@ -48,7 +48,7 @@ RUN pip install --upgrade pip \
 # Omit the large optional cubin bundle; other cubins can be downloaded on demand.
 # Drop cached modules none of FLASHINFER_KEEP_ARCHS can run (about 0.9 GB for 8.6); add an arch or use "all" before
 # deploying to other GPUs. Pruned in this layer, since a later one could not shrink it.
-ARG FLASHINFER_VERSION=0.6.16.post3
+ARG FLASHINFER_VERSION=0.7.3
 ARG FLASHINFER_KEEP_ARCHS=8.6
 COPY --chown=ray:users scripts/prune_flashinfer_cache.py /tmp/prune_flashinfer_cache.py
 RUN pip install "flashinfer-python==${FLASHINFER_VERSION}" \

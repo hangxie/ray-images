@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_serve_meeting import client, replica, stt  # noqa: F401  # fixtures
+from test_serve_meeting import client, replica  # noqa: F401  # fixtures
 
 NODE = shutil.which("node")
 

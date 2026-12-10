@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import http.client
+import io
 import json
 import logging
 import socket
@@ -12,8 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-import numpy as np
 import pytest
+import soundfile as sf
 from conftest import serve_client
 
 import serve_chat
@@ -73,7 +74,7 @@ class Backends:
                 if self.path == "/tts/health":
                     return self.send(200, {"status": "ok", "languages": ["auto", "chinese", "english"]})
                 if self.path == "/tts/audio/voices":
-                    voices = [{"id": "alice", "name": "alice"}, {"id": "bob", "name": "bob"}]
+                    voices = ["alice", "bob"]
                     return self.send(200, {"voices": voices})
                 self.send(404, {"error": "Not found"})
 
@@ -111,7 +112,7 @@ class Backends:
                 for _ in range(2):
                     self.chunk(b"data: " + json.dumps({"type": "speech.audio.delta", "audio": pcm}).encode() + b"\n\n")
                     if backends.tts_error is not None:
-                        error = {"type": "error", "error": {"message": backends.tts_error}}
+                        error = {"type": "speech.audio.error", "error": {"message": backends.tts_error}}
                         self.chunk(b"data: " + json.dumps(error).encode() + b"\n\n")
                         self.chunk(b"")
                         return None
@@ -325,8 +326,8 @@ def test_text_turn(client, backends):
     audio = [e for e in events if e["type"] == "audio"]
     assert [(e["index"], e["part"]) for e in audio] == [(0, 0), (0, 1), (1, 0), (1, 1)]
     assert [e["text"] for e in audio] == ["Hello there.", None, "How are you today?", None]
-    assert audio[0]["sample_rate"] == 16000 and audio[0]["seconds"] == 0.1
-    assert len(base64.b64decode(audio[0]["pcm"])) == 3200
+    assert audio[0]["sample_rate"] == 24000 and audio[0]["seconds"] == 0.1
+    assert len(base64.b64decode(audio[0]["pcm"])) == 4800
     assert "first_audio" in audio[0] and "first_audio" not in audio[1]
     done = events[-1]
     assert done["type"] == "done" and done["reply"] == "Hello there. How are you today?"
@@ -338,45 +339,48 @@ def test_text_turn(client, backends):
     assert llm["messages"][0]["content"].startswith("Be brief.\nReply in the language of the user's latest message")
     assert llm["messages"][1:] == [{"role": "assistant", "content": "Earlier."}, {"role": "user", "content": "Hi"}]
     assert backends.sent("tts") == [
-        {"input": text, "voice": "bob", "language": "auto", "response_format": "pcm", "stream_format": "sse"}
+        {
+            "model": "tts",
+            "task_type": "Base",
+            "input": text,
+            "voice": "bob",
+            "language": "auto",
+            "response_format": "pcm",
+            "stream_format": "sse",
+        }
         for text in ("Hello there.", "How are you today?")
     ]
     assert backends.sent("stt") == []
 
 
-@pytest.mark.parametrize("rate", [16000, 24000, 44100, 48000])
-def test_pcm_resampler_chunk_boundaries(rate):
-    samples = (12000 * np.sin(2 * np.pi * 1000 * np.arange(rate) / rate)).astype("<i2")
-    whole = serve_chat.PCMResampler(rate).feed(samples.tobytes())
-    stream = serve_chat.PCMResampler(rate)
-    pieces = b"".join(stream.feed(piece.tobytes()) for piece in np.array_split(samples, 137))
-    assert pieces == whole
-    assert len(whole) == 32000
-    output = np.frombuffer(whole, dtype="<i2")[100:]
-    assert np.sqrt(np.mean(output.astype(float) ** 2)) == pytest.approx(12000 / np.sqrt(2), rel=0.02)
-
-
-def test_pcm_resampler_filters_aliasing():
-    samples = (12000 * np.sin(2 * np.pi * 10000 * np.arange(24000) / 24000)).astype("<i2")
-    output = np.frombuffer(serve_chat.PCMResampler(24000).feed(samples.tobytes()), dtype="<i2")[100:]
-    assert np.sqrt(np.mean(output.astype(float) ** 2)) < 100
-
-
-def test_pcm_resampler_keeps_lower_rates():
-    pcm = np.arange(8000, dtype="<i2").tobytes()
-    stream = serve_chat.PCMResampler(8000)
-    assert stream.sample_rate == 8000
-    assert stream.feed(pcm) == pcm
+def ogg_pages(data):
+    """The Ogg pages in `data`, which must be whole pages and nothing else."""
+    pages, at = [], 0
+    while at < len(data):
+        assert data[at : at + 4] == b"OggS"
+        segments = data[at + 26]
+        end = at + 27 + segments + sum(data[at + 27 : at + 27 + segments])
+        assert end <= len(data)
+        pages.append(data[at:end])
+        at = end
+    return pages
 
 
 def test_opus_turn(client, backends):
-    """Opus pieces are relayed as TTS sent them, without PCM's sample rate and length."""
+    """TTS still sends PCM; the replica streams each sentence to the page as its own Ogg Opus file."""
     events = chat(client, text="Hi", codec="opus")
     audio = [e for e in events if e["type"] == "audio"]
-    assert [(e["index"], e["part"]) for e in audio] == [(0, 0), (0, 1), (1, 0), (1, 1)]
-    assert all(e["opus"] == base64.b64encode(b"\0\0" * 2400).decode() for e in audio)
+    assert [tts["response_format"] for tts in backends.sent("tts")] == ["pcm", "pcm"]
     assert not any({"pcm", "sample_rate", "seconds"} & e.keys() for e in audio)
-    assert [tts["response_format"] for tts in backends.sent("tts")] == ["opus", "opus"]
+    assert [e["text"] for e in audio if e["part"] == 0] == ["Hello there.", "How are you today?"]
+    for index in (0, 1):
+        sentence = [e for e in audio if e["index"] == index]
+        assert [e["part"] for e in sentence] == list(range(len(sentence)))
+        pieces = [base64.b64decode(e["opus"]) for e in sentence]
+        pages = [ogg_pages(piece) for piece in pieces]  # every event is whole pages
+        assert len(pages[0]) > 2  # the first piece's audio is not held back behind OpusHead and OpusTags
+        samples, rate = sf.read(io.BytesIO(b"".join(pieces)), dtype="int16")
+        assert len(samples) / rate == pytest.approx(0.2, abs=0.02)  # both 0.1 s pieces
     assert events[-1]["type"] == "done"
 
 
@@ -510,13 +514,11 @@ def test_busy_tts_voices_is_502(client, backends):
     assert response.json() == {"error": 'TTS unavailable: TTS returned 503: {"error": "busy"}'}
 
 
-def test_tts_languages_are_retried_until_tts_answers(client, backends):
-    backends.discovery = [503]
-    chat(client, text="Bonjour")  # /health busy: the turn falls back to auto
-    backends.reply = ["Bonjour."]
-    chat(client, text="你好")  # asked again, now answered
-    assert [t["language"] for t in backends.sent("tts")] == ["auto", "auto", "chinese"]
-    assert [name for name, _ in backends.requests if name == "GET /tts/health"] == ["GET /tts/health"] * 2
+def test_whisper_language_codes(client, backends):
+    backends.transcript = {"text": "Ni hao", "language": "zh"}
+    chat(client, audio=base64.b64encode(b"wav").decode())
+    assert all(t["language"] == "chinese" for t in backends.sent("tts"))
+    assert all(path != "GET /tts/health" for path, _ in backends.requests)
 
 
 def test_oversized_request_is_refused_by_content_length(client, monkeypatch):

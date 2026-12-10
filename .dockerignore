@@ -3,8 +3,6 @@
 *
 !scripts/prune_flashinfer_cache.py
 !serve/common/
-!serve/tts/
-!serve/stt/
 !serve/chat/
 !serve/meeting/
 **/__pycache__

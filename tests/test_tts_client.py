@@ -8,19 +8,31 @@ from types import SimpleNamespace
 
 import pytest
 import uvicorn
-from conftest import serve_client
-from test_serve_tts_api import make_replica, voices_dir  # noqa: F401  # voices_dir is a fixture
+from conftest import tone, wav_bytes
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, Response
 
-import serve_tts
 import tts_client
 
 
 @pytest.fixture
-def tts_url(voices_dir, no_cuda):  # noqa: F811
-    serve_client(serve_tts, make_replica(voices_dir))  # binds the routes to the replica
+def tts_url():
+    api = FastAPI()
+
+    @api.get("/v1/models")
+    def models():
+        return {"data": [{"id": "tts"}]}
+
+    @api.post("/v1/audio/speech")
+    def speech(request: dict):
+        assert request["model"] == "tts" and request["task_type"] == "Base"
+        if request["voice"] != "alice":
+            return JSONResponse({"error": {"message": "Select a reference voice"}}, 400)
+        return Response(wav_bytes(tone(seconds=1.5), 24000), media_type="audio/wav")
+
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(serve_tts.api, log_level="warning", lifespan="off"))
+    server = uvicorn.Server(uvicorn.Config(api, log_level="warning", lifespan="off"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     while not server.started:
@@ -28,7 +40,6 @@ def tts_url(voices_dir, no_cuda):  # noqa: F811
     yield f"http://127.0.0.1:{sock.getsockname()[1]}"
     server.should_exit = True
     thread.join(10)
-    serve_tts.api.dependency_overrides.clear()
 
 
 def pool(url, voice="alice"):
@@ -41,7 +52,7 @@ def pool(url, voice="alice"):
 def test_paragraphs_are_synthesized(tts_url, tmp_path, suffix):
     run = pool(tts_url + suffix)
     replies = run.probe()
-    assert tts_client.models(replies) == "Qwen/tiny"
+    assert tts_client.models(replies) == "tts"
     tts_client.check_speed(replies, 1.0, pytest.fail)
     jobs = [tts_client.Job(text, str(tmp_path / f"{i}.wav"), f"[{i}/2]") for i, text in enumerate(["One.", "Two."], 1)]
     run.start(jobs)

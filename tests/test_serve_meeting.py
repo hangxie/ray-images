@@ -1,219 +1,260 @@
-"""serve_meeting's page and relay against serve_stt's real routes, with a fake Whisper, on loopback."""
+"""serve_meeting's transcription API and live stream, on a replica with a fake Whisper."""
 
 import json
 import logging
 import re
-import socket
-import threading
-import time
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
-import uvicorn
-from conftest import serve_client
-from starlette.websockets import WebSocketDisconnect
-from test_serve_stt import pcm, replica, silence, speech  # noqa: F401  # replica is a fixture
-from transformers.models.whisper.tokenization_whisper import TO_LANGUAGE_CODE
+from conftest import serve_client, tone
 
 import serve_meeting
-import serve_stt
-
-
-class STTServer:
-    """serve_stt on loopback, recording each request's path, query and Authorization, and finished handlers."""
-
-    def __init__(self, whisper):
-        self.requests: list[tuple[str, str, str]] = []
-        self.finished: list[str] = []
-        serve_client(serve_stt, whisper)  # binds the routes to the STT replica
-
-        async def app(scope, receive, send):
-            if scope["type"] in ("http", "websocket"):
-                headers = dict(scope["headers"])
-                self.requests.append(
-                    (scope["path"], scope["query_string"].decode(), headers.get(b"authorization", b"").decode())
-                )
-            await serve_stt.api(scope, receive, send)
-            if scope["type"] == "websocket":
-                self.finished.append(scope["path"])
-
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
-        self.server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
-        self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [sock]}, daemon=True)
-        self.thread.start()
-        while not self.server.started:
-            time.sleep(0.01)
-
-    def stop(self):
-        self.server.should_exit = True
-        self.thread.join(10)
-        serve_stt.api.dependency_overrides.clear()
+from speech_languages import TO_LANGUAGE_CODE
 
 
 @pytest.fixture
-def stt(replica):  # noqa: F811
-    server = STTServer(replica)
-    yield server
-    server.stop()
+def replica(monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1e9)  # no previews, except in test_stream_previews
+    replica = object.__new__(cast(Any, serve_meeting.Meeting).func_or_class)
+    replica.diarizer = None
+    replica.calls = []
+    replica.config = {"stt_url": "http://localhost:9/v1", "stt_token": "test"}
+    replica.detector = lambda: loud  # exact cuts; Silero itself is tested on real speech below
 
+    async def transcribe(audio, language, prompt="", **_):
+        replica.calls.append((audio, language))
+        return [(0.0, len(audio) / 16000, "Hello world.")], language or "fr"
 
-def make_replica(stt_url, token=""):
-    meeting = object.__new__(cast(Any, serve_meeting.Meeting).func_or_class)
-    meeting.config = {"stt_url": stt_url, "stt_token": token}
-    meeting.languages = None
-    return meeting
+    replica.transcribe = transcribe
+    return replica
 
 
 @pytest.fixture
-def client(stt):
-    yield serve_client(serve_meeting, make_replica(stt.url, "stt-pat"))
+def client(replica):
+    yield serve_client(serve_meeting, replica)
     serve_meeting.api.dependency_overrides.clear()
 
 
-def page_languages(page):
-    found = re.search(r"const LANGUAGE_CODES = (\{.*?\});", page)
-    assert found
-    return json.loads(found.group(1))
+FRAME = serve_meeting.Segmenter.FRAME / 16000  # seconds
 
 
-def test_settings(monkeypatch):
-    monkeypatch.setenv("MEETING_STT_URL", "http://stt:8000/v1/")
-    monkeypatch.setenv("MEETING_STT_TOKEN", "secret")
-    assert serve_meeting.settings() == {"stt_url": "http://stt:8000/v1", "stt_token": "secret"}
-    monkeypatch.delenv("MEETING_STT_URL")
-    monkeypatch.delenv("MEETING_STT_TOKEN")
-    assert serve_meeting.settings() == {"stt_url": "http://localhost:8000/v1", "stt_token": ""}
+def speech(seconds, amplitude=0.1):
+    """A tone: speech to the `loud` detector, which the cutting-rule tests use."""
+    return tone(seconds=seconds, rate=16000, amplitude=amplitude)
 
 
-@pytest.mark.parametrize(
-    ("stt_url", "language", "url"),
-    [
-        ("http://stt:8000/v1", "", "ws://stt:8000/v1/audio/stream"),
-        ("https://stt.example/v1", "chinese", "wss://stt.example/v1/audio/stream?language=chinese"),
-        ("http://stt/v1", "a b&c", "ws://stt/v1/audio/stream?language=a+b%26c"),
-    ],
-)
-def test_stream_url(stt_url, language, url):
-    assert serve_meeting.stream_url(stt_url, language) == url
+def silence(seconds):
+    return np.zeros(round(seconds * 16000), dtype=np.float32)
 
 
-@pytest.mark.parametrize(("code", "sent"), [(1000, 1000), (1008, 1008), (4000, 4000), (1006, 1011), (None, 1011)])
-def test_close_code(code, sent):
-    assert serve_meeting.close_code(code) == sent
+def loud(frame):
+    """A stand-in for Silero VAD with exact answers: a frame louder than -40 dBFS is speech."""
+    return 0.9 if np.sqrt(np.mean(np.square(frame))) > 0.01 else 0.0
 
 
-def test_page_uses_relative_urls(client):
-    response = client.get("/")
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "text/html; charset=utf-8"
-    assert response.headers["cache-control"] == "no-store"
-    assert "new URL('api/stream', location.href)" in response.text
-    assert "fetch(" not in response.text  # the page uses only its stream
-    assert f'<span id="version">{serve_meeting.VERSION}</span>' in response.text
+def segment(audio, segmenter=None, step=1600):
+    """Pieces of `audio` fed in 0.1 s chunks, as the page sends them, then flushed."""
+    segmenter = segmenter or serve_meeting.Segmenter(loud)
+    pieces = [p for i in range(0, len(audio), step) for p in segmenter.feed(audio[i : i + step])]
+    return pieces + segmenter.flush()
 
 
-def test_page_language_menu_has_stt_languages(client, stt):
-    codes = page_languages(client.get("/").text)
-    assert codes == TO_LANGUAGE_CODE and codes["mandarin"] == "zh"
-    presets = re.findall(r'<option value="([a-z]+)">', client.get("/").text)
-    assert presets == ["english", "chinese", "spanish", "french", "korean", "japanese", "other"]
-    assert all(p in codes for p in presets[:-1])  # each preset is a name STT accepts
-    assert [r for r in stt.requests if r[0] == "/v1/health"] == [("/v1/health", "", "Bearer stt-pat")]  # read once
+def spans(pieces):
+    return [(round(p["start"], 2), round(p["end"], 2), p["paragraph"]) for p in pieces]
 
 
-def test_page_loads_while_stt_is_down():
-    meeting = make_replica("http://127.0.0.1:9/v1")
-    client = serve_client(serve_meeting, meeting)
-    try:
-        response = client.get("/")
-    finally:
-        serve_meeting.api.dependency_overrides.clear()
-    assert response.status_code == 200
-    assert page_languages(response.text) == {}
-    assert meeting.languages is None  # asked again on the next page
+def test_short_speech_is_one_piece_trimmed_to_speech():
+    pieces = segment(np.concatenate([silence(1.0), speech(2.0), silence(1.0)]))
+    # Speech in frames 31 (0.992 s, which holds its first 8 ms) to 93; 10 frames (0.32 s) of margin each side.
+    assert spans(pieces) == [(round(21 * FRAME, 2), round(104 * FRAME, 2), True)]
+    assert pieces[0]["audio"].size == 83 * 512
 
 
-def test_page_does_not_wait_long_for_a_hanging_stt(monkeypatch):
-    # serve.ingress copies the class by value, globals included, so patch the copy's rather than the module's
-    replica_globals = cast(Any, serve_meeting.Meeting).func_or_class.stt_health.__globals__
-    monkeypatch.setitem(replica_globals, "HEALTH_TIMEOUT", 0.2)
-    with socket.socket() as hanging:  # takes connections (into its backlog) and never answers
-        hanging.bind(("127.0.0.1", 0))
-        hanging.listen()
-        client = serve_client(serve_meeting, make_replica(f"http://127.0.0.1:{hanging.getsockname()[1]}/v1"))
-        try:
-            started = time.perf_counter()
-            response = client.get("/")
-            elapsed = time.perf_counter() - started
-        finally:
-            serve_meeting.api.dependency_overrides.clear()
-    assert response.status_code == 200 and page_languages(response.text) == {}
-    assert elapsed < 1.5
+def test_pause_after_min_seconds_ends_a_piece():
+    # The 0.2 s pause at 3 s is too early; the one at 6 s ends the piece once 8 quiet frames (0.256 s) have gone by.
+    audio = np.concatenate([speech(3.0), silence(0.2), speech(2.8), silence(0.5), speech(2.0)])
+    pieces = spans(segment(audio))
+    assert len(pieces) == 2 and pieces[0][:1] == (0.0,) and pieces[1][2] is False
+    assert 6.0 < pieces[0][1] < 6.3 and pieces[0][1] == pieces[1][0]
 
 
-def test_health(client, stt):
-    assert client.get("/health").json() == {"status": "ok", "version": serve_meeting.VERSION, "stt": stt.url}
+def test_long_speech_is_cut_at_the_frame_least_like_speech_by_max_seconds():
+    audio = speech(20.0, amplitude=0.2)
+    dip = round(9.0 / FRAME)  # one frame that isn't speech, too short for a pause
+    audio[dip * 512 : (dip + 1) * 512] = 0
+    assert spans(segment(audio)) == [
+        (0.0, round((dip + 1) * FRAME, 2), True),
+        (round((dip + 1) * FRAME, 2), 20.0, False),
+    ]
 
 
-def test_unknown_route_is_json_404(client):
-    response = client.get("/nope")
-    assert response.status_code == 404
-    assert response.json() == {"error": "Not found"}
+def test_silence_is_dropped_and_a_long_gap_starts_a_paragraph():
+    audio = np.concatenate([speech(1.0), silence(12.0), speech(1.0), silence(1.0), speech(1.0)])
+    pieces = spans(segment(audio, serve_meeting.Segmenter(loud, min_seconds=1.0)))
+    assert [(round(start), paragraph) for start, _, paragraph in pieces] == [(0, True), (13, True), (15, False)]
 
 
-def test_stream_is_relayed_to_stt(client, stt, replica):  # noqa: F811
-    audio = np.concatenate([speech(5.5), silence(3.0), speech(1.0)])
+def test_no_speech_gives_no_pieces():
+    assert segment(silence(30.0)) == []
+    assert segment(np.concatenate([silence(5.0), speech(0.1), silence(5.0)])) == []
+
+
+def test_short_runs_of_speech_do_not_count():
+    # 0.2 s blips (a beat, a clatter) from 3 s to 6 s, between sentences at 0 s and 7 s: they make no piece, and the
+    # sentences are still apart enough for two paragraphs.
+    blips = np.concatenate([np.concatenate([speech(0.2), silence(0.4)]) for _ in range(5)])
+    audio = np.concatenate([speech(2.0), silence(1.0), blips, silence(1.0), speech(2.0)])
+    pieces = spans(segment(audio, serve_meeting.Segmenter(loud, min_seconds=1.0)))
+    assert [p[2] for p in pieces] == [True, True]
+    assert pieces[0][1] < 2.4 and pieces[1][0] > 6.6
+
+
+CLIP = Path(__file__).with_name("data") / "speech.flac"  # two sentences 0.5 s apart, from macOS `say`
+
+
+def music(seconds, level_db, rng):
+    """Music with a beat, which a loudness detector took for continuous speech."""
+    t = np.arange(round(seconds * 16000)) / 16000
+    chords = [(220.0, 277.2, 329.6), (196.0, 246.9, 293.7), (174.6, 220.0, 261.6), (196.0, 246.9, 293.7)]
+    bar = (t // 2).astype(int) % len(chords)
+    beat = 0.05 + 0.95 * np.exp(-((t % 0.5) * 12))
+    out = sum(np.sin(2 * np.pi * np.array([c[k] for c in chords])[bar] * t) for k in range(3)) * beat
+    out = out + rng.standard_normal(t.size) * np.exp(-(((t + 0.25) % 0.5) * 40)) * 0.5
+    return (out * 10 ** (level_db / 20) / np.sqrt(np.mean(out**2))).astype(np.float32)
+
+
+@pytest.fixture(scope="module")
+def silero():
+    return cast(Any, serve_meeting.Meeting).func_or_class.detector
+
+
+def test_silero_finds_paragraphs_under_music(silero):
+    import soundfile as sf
+
+    clip, _ = sf.read(CLIP, dtype="float32")
+    voice = np.concatenate([clip, silence(3.0), clip, silence(3.0), clip])
+    starts = [0.0, clip.size / 16000 + 3, 2 * (clip.size / 16000 + 3)]
+    rng = np.random.default_rng(0)
+    for level in (None, -45, -35, -25, -20):
+        audio = voice if level is None else voice + music(voice.size / 16000, level, rng)
+        pieces = segment(audio, serve_meeting.Segmenter(silero(None)))
+        paragraphs = [p["start"] for p in pieces if p["paragraph"]]
+        assert len(paragraphs) == 3 and all(abs(p - s) < 0.5 for p, s in zip(paragraphs, starts, strict=True)), (
+            level,
+            spans(pieces),
+        )
+
+
+def test_silero_drops_music_noise_and_silence(silero):
+    rng = np.random.default_rng(1)
+    for audio in (music(30.0, -20, rng), (rng.standard_normal(30 * 16000) * 0.03).astype(np.float32), silence(30.0)):
+        assert segment(audio, serve_meeting.Segmenter(silero(None))) == []
+
+
+def pcm(audio):
+    return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+def stream(client, audio, query=""):
+    """Events of a live transcription of `audio`, sent in 0.1 s chunks."""
     events: list[dict] = []
-    with client.websocket_connect("/api/stream?language=french") as ws:
+    with client.websocket_connect(f"/api/stream{query}") as ws:
         for i in range(0, len(audio), 1600):
             ws.send_bytes(pcm(audio[i : i + 1600]))
         ws.send_text(json.dumps({"type": "stop"}))
         while not events or events[-1]["type"] != "done":
             events.append(ws.receive_json())
-        with pytest.raises(WebSocketDisconnect) as closed:
-            ws.receive_json()
-    assert closed.value.code == 1000
-    assert [e["type"] for e in events] == ["segment", "segment", "done"]
-    assert [(e["text"], e["language"], e["paragraph"]) for e in events[:2]] == [
-        ("Hello world.", "french", True),
-        ("Hello world.", "french", True),
+    return events
+
+
+def test_stream_transcribes_pieces_with_context(client, replica):
+    prompts = []
+
+    async def transcribe(audio, language, prompt="", **_):
+        prompts.append((prompt, language))
+        return [(0.0, len(audio) / 16000, f"Piece {len(prompts)}.")], language or "fr"
+
+    replica.transcribe = transcribe
+    audio = np.concatenate([speech(5.5), silence(3.0), speech(2.0), silence(0.5), speech(1.0)])
+    events = stream(client, audio)
+    assert [e.pop("seconds") >= 0 for e in events[:-1]] == [True] * 3
+    assert events == [
+        {"type": "segment", "start": 0.0, "end": 5.76, "text": "Piece 1.", "language": "french", "paragraph": True},
+        {"type": "segment", "start": 8.16, "end": 10.78, "text": "Piece 2.", "language": "french", "paragraph": True},
+        {"type": "segment", "start": 10.78, "end": 12.0, "text": "Piece 3.", "language": "french", "paragraph": False},
+        {"type": "done"},
     ]
-    assert ("/v1/audio/stream", "language=french", "Bearer stt-pat") in stt.requests
-    assert sum(a.size for a, _ in replica.calls) > 6 * 16000  # the audio reached Whisper
+    # Each piece gets the text so far as its prompt, and the language found in the first.
+    assert prompts == [("", None), ("Piece 1.", "fr"), ("Piece 1. Piece 2.", "fr")]
 
 
-def test_stt_errors_and_close_reach_the_page(client):
+def test_stream_previews_the_piece_being_spoken(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1.0)
+    seen = []
+
+    async def transcribe(audio, language, prompt="", **_):
+        seen.append(audio.size / 16000)
+        return [(0.0, len(audio) / 16000, f"{audio.size / 16000:.1f} s.")], "en"
+
+    replica.transcribe = transcribe
+    events = stream(client, np.concatenate([speech(8.0), silence(1.0), speech(3.0)]))
+    partials = [e for e in events if e["type"] == "partial"]
+    segments = [e for e in events if e["type"] == "segment"]
+    assert [s["start"] for s in segments] == [0.0, 8.67]
+    assert len(partials) >= 3
+    for p in partials:  # each previews a piece that later ends, and comes before it
+        segment_at = next(i for i, e in enumerate(events) if e["type"] == "segment" and e["start"] == p["start"])
+        assert events.index(p) < segment_at
+    texts = [float(p["text"].split()[0]) for p in partials if p["start"] == 0.0]
+    assert texts == sorted(texts) and texts[-1] < 8.3  # growing previews of the first piece, never past its end
+
+
+def test_stream_language_is_given(client, replica):
+    events = stream(client, speech(1.0), "?language=English")
+    assert events[0]["language"] == "english" and replica.calls[-1][1] == "en"
+
+
+def test_stream_skips_empty_text(client, replica):
+    async def empty(*args, **kwargs):
+        return [], "en"
+
+    replica.transcribe = empty
+    assert stream(client, speech(1.0)) == [{"type": "done"}]
+
+
+def test_stream_reports_failed_pieces_and_goes_on(client, replica):
+    prompts = []
+
+    async def transcribe(audio, language, prompt="", **_):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise RuntimeError("CUDA error")
+        return [(0.0, len(audio) / 16000, "Later.")], "en"
+
+    replica.transcribe = transcribe
+    events = stream(client, np.concatenate([speech(5.5), silence(3.0), speech(1.0)]))
+    assert [e["type"] for e in events] == ["error", "segment", "done"]
+    assert events[0]["message"] == "CUDA error"
+    assert prompts == ["", ""]
+
+
+def test_stream_rejects_unknown_language(client, replica):
     with client.websocket_connect("/api/stream?language=klingon") as ws:
         assert ws.receive_json() == {"type": "error", "message": "Unknown language: klingon"}
-        with pytest.raises(WebSocketDisconnect) as closed:
-            ws.receive_json()
-    assert closed.value.code == 1008
+    assert not replica.calls
 
 
-def test_stt_down_closes_the_stream():
-    client = serve_client(serve_meeting, make_replica("http://127.0.0.1:9/v1"))
-    try:
-        with client.websocket_connect("/api/stream") as ws:
-            event = ws.receive_json()
-            with pytest.raises(WebSocketDisconnect) as closed:
-                ws.receive_json()
-    finally:
-        serve_meeting.api.dependency_overrides.clear()
-    assert event["type"] == "error" and event["message"].startswith("STT unavailable")
-    assert (closed.value.code, closed.value.reason) == (1011, "STT unavailable")
-
-
-def test_page_leaving_closes_the_stt_stream(client, stt):
+def test_stream_ignores_other_text_messages(client, replica):
     with client.websocket_connect("/api/stream") as ws:
-        ws.send_bytes(pcm(speech(1.0)))
-    for _ in range(500):
-        if stt.finished:
-            break
-        time.sleep(0.01)
-    assert stt.finished == ["/v1/audio/stream"]
+        ws.send_text("not json")
+        ws.send_text(json.dumps(["stop"]))
+        ws.send_bytes(pcm(speech(1.0)) + b"\x00")  # the odd byte is dropped
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert ws.receive_json()["type"] == "segment"
+        assert ws.receive_json() == {"type": "done"}
+    assert replica.calls[0][0].size == 16000
 
 
 CALLER = {"X-Consumer": "svc", "X-Auth-Request-Email": "a@example.com", "Authorization": "Bearer secret"}
@@ -237,3 +278,118 @@ def test_caller_is_logged(client, caplog):
     assert health.startswith("GET /health 200 ") and health.endswith(" consumer=svc email=a@example.com")
     assert stream.startswith("WS /api/stream accepted ")
     assert "secret" not in caplog.text
+
+
+def test_stream_speaker_turns(client, replica):
+    one, both = {"speaker": 1, "overlap": False}, {"speaker": None, "overlap": True}
+
+    class TwoTurns:
+        def turns(self, audio, profiles):
+            return [(0, 24000, one), (24000, len(audio), both)]
+
+    calls = []
+
+    async def transcribe(audio, language, prompt="", **_):
+        calls.append(audio.size)
+        return [(0.0, 1.5, "Hello there,"), (1.5, 3.0, "no you.")], "en"
+
+    replica.diarizer, replica.transcribe = TwoTurns(), transcribe
+    first, second, done = stream(client, speech(3))
+    assert calls == [48000]  # Whisper hears the whole piece once
+    assert (first["text"], first["start"], first["end"], first["speaker"], first["overlap"]) == (
+        "Hello there,",
+        0,
+        1.5,
+        1,
+        False,
+    )
+    assert (second["text"], second["start"], second["end"], second["speaker"], second["overlap"]) == (
+        "no you.",
+        1.5,
+        3,
+        None,
+        True,
+    )
+    assert first["paragraph"] and not second["paragraph"]
+    assert done == {"type": "done"}
+
+
+def test_stream_without_speakers_when_analysis_fails(client, replica):
+    class Broken:
+        def turns(self, audio, profiles):
+            raise RuntimeError("onnx")
+
+    replica.diarizer = Broken()
+    first, done = stream(client, speech(1))
+    assert first["text"] == "Hello world." and "speaker" not in first and done == {"type": "done"}
+
+
+def test_only_final_segments_are_timed(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1.0)
+    calls: list[bool] = []
+
+    async def transcribe(audio, language, prompt="", timed=False, **_):
+        calls.append(timed)
+        return [(0.0, len(audio) / 16000, "Hi.")], "en"
+
+    replica.transcribe = transcribe
+    events = stream(client, np.concatenate([speech(6.0), silence(1.0)]))
+    assert any(e["type"] == "partial" for e in events)
+    assert calls.count(True) == 1 and calls[-1]  # previews untimed, the piece's segment timed
+
+
+def page_languages(page):
+    found = re.search(r"const LANGUAGE_CODES = (\{.*?\});", page)
+    assert found
+    return json.loads(found.group(1))
+
+
+def test_page_uses_relative_urls(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+    assert response.headers["cache-control"] == "no-store"
+    assert "new URL('api/stream', location.href)" in response.text
+    assert "fetch(" not in response.text  # the page uses only its stream
+    assert f'<span id="version">{serve_meeting.VERSION}</span>' in response.text
+
+
+def test_page_language_menu_has_whisper_languages(client):
+    codes = page_languages(client.get("/").text)
+    assert codes == TO_LANGUAGE_CODE and codes["mandarin"] == "zh"
+    presets = re.findall(r'<option value="([a-z]+)">', client.get("/").text)
+    assert presets == ["english", "chinese", "spanish", "french", "korean", "japanese", "other"]
+    assert all(p in codes for p in presets[:-1])  # each preset is a name STT accepts
+
+
+def test_stop_flushes_whisper_request_before_done(client, replica):
+    import io
+    import wave
+    from email.parser import BytesParser
+    from email.policy import default
+
+    import httpx
+
+    def whisper(request):
+        assert request.url == "http://localhost:9/v1/audio/transcriptions"
+        assert request.headers["Authorization"] == "Bearer test"
+        header = f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode()
+        parts = BytesParser(policy=default).parsebytes(header + request.content)
+        fields = {
+            p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in parts.iter_parts()
+        }
+        assert fields["model"] == b"whisper" and fields["language"] == b"en"
+        assert fields["response_format"] == b"verbose_json"
+        audio = fields["file"]
+        assert isinstance(audio, bytes)
+        with wave.open(io.BytesIO(audio)) as wav:
+            assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 16000)
+        return httpx.Response(
+            200, json={"language": "en", "segments": [{"start": 0.1, "end": 0.9, "text": " Last words."}]}
+        )
+
+    del replica.transcribe
+    replica.whisper = httpx.AsyncClient(transport=httpx.MockTransport(whisper))
+    final, done = stream(client, speech(1), "?language=en")
+    assert (final["type"], final["start"], final["end"], final["text"]) == ("segment", 0.1, 0.9, "Last words.")
+    assert done == {"type": "done"}

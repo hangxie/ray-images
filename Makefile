@@ -68,7 +68,7 @@ build-vllm:  ## Build hangxie/ray-vllm (vLLM)
 	$(call build_image,vllm)
 
 .PHONY: build-voice
-build-voice:  ## Build hangxie/ray-voice (TTS, STT, voice chat, meeting notes)
+build-voice:  ## Build hangxie/ray-voice (CPU voice chat and meeting notes)
 	$(call build_image,voice)
 
 .PHONY: clean

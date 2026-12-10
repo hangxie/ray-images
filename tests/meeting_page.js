@@ -125,6 +125,15 @@ const deliver = (socket, event) => socket.onmessage({data: JSON.stringify(event)
   check(!$('meeting').disabled && $('meeting').textContent === 'Start meeting', 'done ends the meeting');
   port.onmessage({data: frame});  // the microphone keeps running after the meeting
   check(socket.sent.length === pcm.length + 2, 'nothing is sent after the meeting');
+  await $('meeting').onclick();
+  const connecting = sockets.at(-1);
+  port.onmessage({data: frame});
+  $('meeting').onclick();
+  connecting.readyState = WebSocket.OPEN;
+  connecting.onopen();
+  check(new Int16Array(connecting.sent[0]).length > 0 && JSON.parse(connecting.sent[1]).type === 'stop',
+    'Stop during connection setup flushes queued audio before the stop message');
+  deliver(connecting, {type: 'done'});
   process.exit(failed ? 1 : 0);
 })().catch(err => {
   console.log('ERROR', err);
