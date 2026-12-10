@@ -74,8 +74,13 @@ COPY --chown=ray:users docker/vllm/verbose-eos.patch /tmp/verbose-eos.patch
 RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && patch --batch --forward --fuzz=0 -p1 < /tmp/verbose-eos.patch \
     && rm /tmp/verbose-eos.patch
+# 0.34.0 sends Whisper prompts after a literal `<|prev|>`, which garbles them; vllm-project/vllm#53207, after 0.34.0.
+COPY --chown=ray:users docker/vllm/whisper-prompt.patch /tmp/whisper-prompt.patch
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && patch --batch --forward --fuzz=0 -p1 < /tmp/whisper-prompt.patch \
+    && rm /tmp/whisper-prompt.patch
 RUN purelib="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
-    && python3 -m compileall -q "${purelib}/vllm_omni" "${purelib}/vllm/entrypoints/speech_to_text/base/serving.py" \
+    && python3 -m compileall -q "${purelib}/vllm_omni" "${purelib}/vllm" \
     && pip check
 
 # Last, so a new version only changes image metadata and keeps the build cache
