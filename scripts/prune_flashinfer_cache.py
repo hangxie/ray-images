@@ -61,17 +61,17 @@ def main(args):
         print("FlashInfer JIT cache: keeping every module")
         return
     archs = [round(float(a) * 10) for a in args]
-    root = os.path.join(os.path.dirname(flashinfer_jit_cache.__file__), "jit_cache")
     kept = removed = freed = 0
-    for module in sorted(os.listdir(root)):
-        path = os.path.join(root, module)
-        found = module_entries(path)
-        if not found or any(runs_on(found, arch) for arch in archs):
-            kept += 1
-            continue
-        freed += size(path)
-        shutil.rmtree(path)
-        removed += 1
+    for provider in flashinfer_jit_cache.get_jit_cache_providers():
+        for module in sorted(provider.modules):
+            path = os.path.join(provider.jit_cache_dir, module)
+            found = module_entries(path)
+            if not found or any(runs_on(found, arch) for arch in archs):
+                kept += 1
+                continue
+            freed += size(path)
+            shutil.rmtree(path)
+            removed += 1
     print(
         f"FlashInfer JIT cache: kept {kept} modules, removed {removed} unusable on sm_{','.join(map(str, archs))} "
         f"({freed / 1e9:.2f} GB)"
