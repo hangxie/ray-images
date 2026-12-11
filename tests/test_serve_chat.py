@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import http.client
 import io
 import json
@@ -10,6 +11,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -18,6 +20,8 @@ import soundfile as sf
 from conftest import serve_client
 
 import serve_chat
+
+OPENAPI = json.loads((Path(__file__).with_name("data") / "speech_openapi.json").read_text())
 
 
 class Backends:
@@ -35,6 +39,7 @@ class Backends:
         self.tts_hold = None  # an Event: after the first piece, wait for the client to hang up and set it
         self.discovery: list[int] = []  # statuses for the next TTS /health and /audio/voices requests, then 200
         self.requests: list[tuple[str, Any]] = []
+        self.headers: list[tuple[str, dict[str, str]]] = []  # (method and path, headers) of every request
         self.ports: list[tuple[str, int]] = []  # (request, client port): which connection each request came on
         backends = self
 
@@ -69,8 +74,17 @@ class Backends:
             def do_GET(self):
                 backends.ports.append(("GET " + self.path, self.client_address[1]))
                 backends.requests.append(("GET " + self.path, self.headers.get("Authorization")))
+                backends.headers.append(("GET " + self.path, dict(self.headers)))
                 if backends.discovery:
                     return self.send(backends.discovery.pop(0), {"error": "busy"})
+                if self.path in ("/tts/version", "/version"):
+                    return self.send(200, {"version": "0.34.0"})
+                if self.path in ("/tts/openapi.json", "/openapi.json"):
+                    return self.send(200, OPENAPI)
+                if self.path == "/v1/models":
+                    return self.send(
+                        200, {"data": [{"id": "whisper", "root": "/m/openai/whisper", "max_model_len": 448}]}
+                    )
                 if self.path == "/tts/health":
                     return self.send(200, {"status": "ok", "languages": ["auto", "chinese", "english"]})
                 if self.path == "/tts/audio/voices":
@@ -81,7 +95,8 @@ class Backends:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 backends.ports.append((self.path, self.client_address[1]))
-                if self.path == "/v1/audio/transcriptions":
+                backends.headers.append(("POST " + self.path, dict(self.headers)))
+                if self.path in ("/v1/audio/transcriptions", "/v1/audio/translations"):
                     backends.requests.append(("stt", body))
                     if backends.stt_status != 200:
                         return self.send(backends.stt_status, {"error": {"message": "STT broke"}})
@@ -165,6 +180,8 @@ def replica(backends):
 
 @pytest.fixture
 def client(replica):
+    # Free earlier tests' replicas now: Serve's async __del__ can't warn from inside asyncio, as a console relay runs.
+    gc.collect()
     yield serve_client(serve_chat, replica)
     serve_chat.api.dependency_overrides.clear()
 
@@ -668,3 +685,89 @@ def test_caller_is_logged(client, caplog):
     assert health.startswith("GET /health 200 ") and health.endswith(" consumer=svc email=a@example.com")
     assert chat.startswith("POST /api/chat 400 ")
     assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("path", "title", "languages"),
+    [("/tts/", "Text to speech", '"english"'), ("/stt/", "Speech to text", '"zh": "chinese"')],
+)
+def test_console_pages(client, path, title, languages):
+    page = client.get(path)
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert f'<h1>{title} <span id="version">{serve_chat.VERSION}</span></h1>' in page.text
+    assert "function buildForm(" in page.text and languages in page.text and "{{" not in page.text
+
+
+def test_console_relays_with_the_replica_token(client, replica, backends):
+    replica.config["tokens"] = {"STT": "stt-token", "LLM": "", "TTS": "tts-token"}
+    browser = {"Authorization": "Bearer from-the-browser", "Cookie": "_oauth2_proxy=session"}
+    assert client.get("/tts/version", headers=browser).json() == {"version": "0.34.0"}
+    assert client.get("/stt/v1/models", headers=browser).json()["data"][0]["id"] == "whisper"
+    assert client.get("/tts/openapi.json").json() == OPENAPI
+    sent = dict(backends.headers)
+    assert sent["GET /tts/version"]["Authorization"] == "Bearer tts-token" and "Cookie" not in sent["GET /tts/version"]
+    assert sent["GET /v1/models"]["Authorization"] == "Bearer stt-token"
+
+
+def test_console_relays_a_speech_stream(client, backends):
+    response = client.post("/tts/v1/audio/speech", json={"input": "Hi", "voice": "bob", "stream_format": "sse"})
+    assert response.status_code == 200 and response.headers["content-type"] == "text/event-stream"
+    assert response.headers["x-sample-rate"] == "24000" and "transfer-encoding" not in response.headers
+    events = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+    assert [e["type"] for e in events] == ["speech.audio.delta", "speech.audio.delta", "speech.audio.done"]
+    assert backends.sent("tts") == [{"input": "Hi", "voice": "bob", "stream_format": "sse"}]
+
+
+@pytest.mark.parametrize("endpoint", ["transcriptions", "translations"])
+def test_console_relays_an_upload_untouched(client, backends, endpoint):
+    response = client.post(
+        f"/stt/v1/audio/{endpoint}", files={"file": ("a.wav", b"RIFF....WAVE")}, data={"language": "en"}
+    )
+    assert response.status_code == 200 and response.json() == backends.transcript
+    (body,) = backends.sent("stt")
+    sent = dict(backends.headers)[f"POST /v1/audio/{endpoint}"]
+    boundary = sent["Content-Type"].partition("boundary=")[2]
+    assert sent["Content-Type"].startswith("multipart/form-data") and boundary.encode() in body
+    assert b'name="file"; filename="a.wav"' in body and b"RIFF....WAVE" in body and b'name="language"' in body
+
+
+def test_console_passes_engine_errors_on(client, backends):
+    backends.stt_status = 400
+    response = client.post("/stt/v1/audio/transcriptions", files={"file": ("a.wav", b"RIFF")})
+    assert response.status_code == 400 and response.json() == {"error": {"message": "STT broke"}}
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/tts/v1/chat/completions"),
+        ("POST", "/tts/version"),
+        ("GET", "/stt/v1/audio/speech"),
+        ("GET", "/tts/v1/audio/speech"),
+    ],
+)
+def test_console_relays_only_its_engine_calls(client, backends, method, path):
+    assert client.request(method, path).status_code == 404
+    assert backends.headers == []
+
+
+def test_console_engine_down_is_502(client, replica):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    replica.config["tts_url"] = f"http://127.0.0.1:{port}/v1"
+    response = client.get("/tts/v1/audio/voices")
+    assert response.status_code == 502 and response.json()["error"].startswith("TTS unavailable")
+
+
+def test_console_upload_limit(client, backends, monkeypatch):
+    monkeypatch.setattr(serve_chat, "MAX_UPLOAD_BYTES", 100)
+    response = client.post("/stt/v1/audio/transcriptions", files={"file": ("a.wav", b"x" * 200)})
+    assert response.status_code == 400 and "between 1 and 100 bytes" in response.json()["error"]
+    assert backends.headers == []
+
+
+def test_engine_url():
+    assert serve_chat.engine_url("https://tts.example/v1", "v1/audio/speech") == "https://tts.example/v1/audio/speech"
+    assert serve_chat.engine_url("https://tts.example/v1", "version") == "https://tts.example/version"
+    assert serve_chat.engine_url("http://h/tts", "openapi.json") == "http://h/tts/openapi.json"

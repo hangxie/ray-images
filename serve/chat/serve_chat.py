@@ -2,7 +2,7 @@
 
 `GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (NDJSON events, audio as `pcm` or `opus`).
 STT, the LLM and TTS are OpenAI-style URLs, so replicas are CPU-only. Worker threads call them; an interrupt shuts
-their sockets.
+their sockets. `GET /tts/` and `GET /stt/` are consoles for the TTS and STT APIs, relayed under the same prefixes.
 """
 
 import asyncio
@@ -46,6 +46,7 @@ SYSTEM_PROMPT = (
 )
 HISTORY_MESSAGES = 20  # earlier turns are dropped so prompt processing stays short
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # a console request: STT's audio file, or TTS's reference audio as base64
 BACKEND_TIMEOUT = 120
 # how long to wait out a busy TTS (503/429)
 TTS_BUSY_WAIT = 20
@@ -70,6 +71,25 @@ TTS_LANGUAGES = {
     "spanish",
     "italian",
 }
+# What the TTS and STT consoles reach through this replica, with its token, by method and engine path; nothing else
+CONSOLE_PATHS = {
+    "tts": {
+        ("GET", "version"),
+        ("GET", "openapi.json"),
+        ("GET", "v1/models"),
+        ("GET", "v1/audio/voices"),
+        ("POST", "v1/audio/speech"),
+    },
+    "stt": {
+        ("GET", "version"),
+        ("GET", "openapi.json"),
+        ("GET", "v1/models"),
+        ("POST", "v1/audio/transcriptions"),
+        ("POST", "v1/audio/translations"),
+    },
+}
+# Not copied from an engine's answer: they describe that connection, not the content relayed
+HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "server", "date"}
 POOL_IDLE_PER_ORIGIN = 8  # idle keep-alive connections kept per backend; more are closed
 DRAIN_TIMEOUT = 5  # how long to wait for the rest of a TTS stream after its `done` before giving up on reuse
 
@@ -304,6 +324,55 @@ class Turn:
 
 def auth(token):
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def console_page(name, languages):
+    """A console page with its version, shared script and language suggestions filled in."""
+    page = (ROOT / name).read_text().replace("{{VERSION}}", html.escape(VERSION))
+    page = page.replace("{{CONSOLE}}", (ROOT / "console.js").read_text())
+    return page.replace("{{LANGUAGES}}", json.dumps(languages).replace("</", "<\\/"))
+
+
+def engine_url(base, path):
+    """`base` is the engine's API URL, `/v1` included; a path outside `v1/` is from the engine's root."""
+    return base + path.removeprefix("v1") if path.startswith("v1/") else f"{base.removesuffix('/v1')}/{path}"
+
+
+async def relay(config, console, path, request):
+    """A console's call to its engine with the replica's token, answered as the engine streams it."""
+    import httpx  # replica only: the head never relays
+
+    if (request.method, path) not in CONSOLE_PATHS[console]:
+        return reply(404, {"error": "Not found"})
+    name = console.upper()
+    headers = auth(config["tokens"][name])
+    if "content-type" in request.headers:
+        headers["Content-Type"] = request.headers["content-type"]
+    try:
+        body = await read_body(request, MAX_UPLOAD_BYTES) if request.method == "POST" else None
+    except ValueError as exc:
+        return reply(400, {"error": str(exc)})
+    # A client per request: the answer outlives this call, and a shared one would outlive its event loop in tests.
+    client = httpx.AsyncClient(timeout=httpx.Timeout(BACKEND_TIMEOUT, connect=10))
+    url = engine_url(config[f"{console}_url"], path)
+    try:
+        answer = await client.send(
+            client.build_request(request.method, url, content=body, headers=headers), stream=True
+        )
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return reply(502, {"error": f"{name} unavailable: {exc}"})
+
+    async def relayed():
+        try:
+            async for data in answer.aiter_raw():
+                yield data
+        finally:  # also when the browser goes away, which closes the engine's request too
+            await answer.aclose()
+            await client.aclose()
+
+    kept = {key: value for key, value in answer.headers.items() if key.lower() not in HOP_HEADERS}
+    return StreamingResponse(relayed(), answer.status_code, headers=kept)
 
 
 def tts_get(pool, config, path):
@@ -604,6 +673,24 @@ class Chat:
         page = (ROOT / "chat.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
         page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.get("/tts/")
+    def tts_page(self):
+        page = console_page("tts.html", ["auto", *sorted(TTS_LANGUAGES)])
+        return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.get("/stt/")
+    def stt_page(self):
+        page = console_page("stt.html", LANGUAGES)
+        return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.api_route("/tts/{path:path}", methods=["GET", "POST"])
+    async def tts_api(self, path: str, request: Request):
+        return await relay(self.config, "tts", path, request)
+
+    @api.api_route("/stt/{path:path}", methods=["GET", "POST"])
+    async def stt_api(self, path: str, request: Request):
+        return await relay(self.config, "stt", path, request)
 
     @api.get("/health")
     def health(self):

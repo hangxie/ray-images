@@ -1,0 +1,1006 @@
+{
+ "components": {
+  "schemas": {
+   "OpenAICreateSpeechRequest": {
+    "properties": {
+     "ambient_sound": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Sound description for ambient/effect synthesis (MOSS-SoundEffect). Natural language, e.g. 'ocean waves crashing on a rocky beach'.",
+      "title": "Ambient Sound"
+     },
+     "cache_salt": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Caller-supplied prefix-cache salt namespace. Composed with the server-derived conditioning identity (adapter-computed or the derived default), so callers narrow sharing (tenants, sessions) without dropping voice/input isolation.",
+      "title": "Cache Salt"
+     },
+     "duration_seconds": {
+      "anyOf": [
+       {
+        "minimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Target audio duration in seconds (MOSS-SoundEffect). Converted to ~12.5 frames/s internally.",
+      "title": "Duration Seconds"
+     },
+     "extra_params": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Optional model-specific parameters passed directly to the model's extra_args.",
+      "title": "Extra Params"
+     },
+     "initial_codec_chunk_frames": {
+      "anyOf": [
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 0.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Per-request initial chunk size override. If null, computed dynamically based on server load.",
+      "title": "Initial Codec Chunk Frames"
+     },
+     "input": {
+      "title": "Input",
+      "type": "string"
+     },
+     "instructions": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Instructions for voice style/emotion (maps to 'instruct' for Qwen3-TTS)",
+      "title": "Instructions"
+     },
+     "language": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Language code (e.g., 'Chinese', 'English', 'Auto')",
+      "title": "Language"
+     },
+     "max_new_tokens": {
+      "anyOf": [
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 1.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Maximum tokens to generate",
+      "title": "Max New Tokens"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model"
+     },
+     "non_streaming_mode": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Qwen3-TTS prompt construction mode override. This does not control HTTP response streaming or async-chunk pipelining. When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True.",
+      "title": "Non Streaming Mode"
+     },
+     "ref_audio": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Reference audio for voice cloning (Base task). URL, base64, or file URI.",
+      "title": "Ref Audio"
+     },
+     "ref_audio_2": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Second reference audio for two-speaker dialogue (MOSS-TTSD). URL, base64, or file URI. Ignored by single-speaker models.",
+      "title": "Ref Audio 2"
+     },
+     "ref_audio_codes": {
+      "anyOf": [
+       {
+        "items": {
+         "items": {
+          "type": "integer"
+         },
+         "type": "array"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pre-computed codec codes of the reference audio, shaped [codebooks, frames]: the raw codebook indices from the deployed model's own codec. Skips reference encoding. Requires ref_text; mutually exclusive with ref_audio, speaker_embedding and an uploaded voice. Supported by Fish Audio Drama 3.",
+      "title": "Ref Audio Codes"
+     },
+     "ref_text": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Transcript of reference audio for voice cloning (Base task)",
+      "title": "Ref Text"
+     },
+     "response_format": {
+      "default": "wav",
+      "enum": [
+       "wav",
+       "pcm",
+       "flac",
+       "mp3",
+       "opus"
+      ],
+      "title": "Response Format",
+      "type": "string"
+     },
+     "sample_rate": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Target sample rate of the returned audio. If omitted, use the model's native sample rate.",
+      "title": "Sample Rate"
+     },
+     "seed": {
+      "anyOf": [
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": -9.223372036854776e+18,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Random seed for reproducible generation. An explicitly set seed isolates the request from other batched work: it waits for the engine to drain and runs alone, which makes its output byte-reproducible but lowers throughput while it runs. A seed copied from a stage's default_sampling_params does not trigger this.",
+      "title": "Seed"
+     },
+     "speaker_embedding": {
+      "anyOf": [
+       {
+        "anyOf": [
+         {
+          "items": {
+           "type": "number"
+          },
+          "type": "array"
+         },
+         {
+          "items": {
+           "items": {
+            "type": "number"
+           },
+           "type": "array"
+          },
+          "type": "array"
+         }
+        ],
+        "maxLength": 8192
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pre-computed speaker embedding vector (1024-dim for 0.6B, 2048-dim for 1.7B). Skips speaker encoder extraction from ref_audio. Implies x_vector_only_mode=True. Mutually exclusive with ref_audio.",
+      "title": "Speaker Embedding"
+     },
+     "speed": {
+      "anyOf": [
+       {
+        "maximum": 4.0,
+        "minimum": 0.25,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": 1.0,
+      "title": "Speed"
+     },
+     "stream": {
+      "default": false,
+      "description": "Streaming switch; defaults to OpenAI speech.audio.* SSE events. Set stream_format='audio' to opt into raw pcm/wav byte streaming. HTTP streaming requires response_format='pcm' or 'wav'. Models with native speed control may accept speed adjustment over HTTP.",
+      "title": "Stream",
+      "type": "boolean"
+     },
+     "stream_format": {
+      "anyOf": [
+       {
+        "enum": [
+         "sse",
+         "audio"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Streaming output format. 'audio' streams raw pcm/wav bytes; 'sse' streams OpenAI speech.audio.* SSE events. If omitted, stream=true selects SSE and stream=false remains non-streaming.",
+      "title": "Stream Format"
+     },
+     "task_type": {
+      "anyOf": [
+       {
+        "enum": [
+         "CustomVoice",
+         "VoiceDesign",
+         "Base"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "TTS task type: CustomVoice, VoiceDesign, or Base (voice clone)",
+      "title": "Task Type"
+     },
+     "token_count": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "maximum": 9.223372036854776e+18,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Optional target for new audio, in codec frames (12.5/s), for MOSS-TTS Local. Does not change max_new_tokens. Resolve automatic estimates on the client before sending.",
+      "title": "Token Count"
+     },
+     "voice": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Speaker/voice to use. For Qwen3-TTS: vivian, ryan, aiden, etc.",
+      "title": "Voice"
+     },
+     "watermarking": {
+      "default": true,
+      "description": "Whether the server's configured watermarking applies to this request.",
+      "title": "Watermarking",
+      "type": "boolean"
+     },
+     "word_timestamps": {
+      "default": false,
+      "description": "When true, non-streaming responses carry per-word timestamps in the X-Word-Timestamps header (JSON list of {word, start_ms, end_ms}, ASCII-escaped; replaced by X-Word-Timestamps-Omitted past 4 KB). Requires the server to be launched with --forced-aligner (400 otherwise). Not supported with stream=true; for streaming use the WebSocket /v1/audio/speech/stream path.",
+      "title": "Word Timestamps",
+      "type": "boolean"
+     },
+     "x_vector_only_mode": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Use speaker embedding only without in-context learning (Base task)",
+      "title": "X Vector Only Mode"
+     }
+    },
+    "required": [
+     "input"
+    ],
+    "title": "OpenAICreateSpeechRequest",
+    "type": "object"
+   },
+   "TranscriptionRequest": {
+    "additionalProperties": true,
+    "properties": {
+     "file": {
+      "contentMediaType": "application/octet-stream",
+      "title": "File",
+      "type": "string"
+     },
+     "frequency_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": 0.0,
+      "title": "Frequency Penalty"
+     },
+     "hotwords": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Hotwords"
+     },
+     "include_stop_str_in_output": {
+      "default": false,
+      "title": "Include Stop Str In Output",
+      "type": "boolean"
+     },
+     "language": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Language"
+     },
+     "length_penalty": {
+      "default": 1.0,
+      "title": "Length Penalty",
+      "type": "number"
+     },
+     "max_completion_tokens": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Completion Tokens"
+     },
+     "min_p": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Min P"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model"
+     },
+     "n": {
+      "default": 1,
+      "title": "N",
+      "type": "integer"
+     },
+     "presence_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": 0.0,
+      "title": "Presence Penalty"
+     },
+     "prompt": {
+      "default": "",
+      "title": "Prompt",
+      "type": "string"
+     },
+     "repetition_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Repetition Penalty"
+     },
+     "response_format": {
+      "anyOf": [
+       {
+        "enum": [
+         "json",
+         "text",
+         "srt",
+         "verbose_json",
+         "vtt"
+        ],
+        "type": "string"
+       },
+       {
+        "const": "diarized_json",
+        "type": "string"
+       }
+      ],
+      "default": "json",
+      "title": "Response Format"
+     },
+     "seed": {
+      "anyOf": [
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": -9.223372036854776e+18,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Seed"
+     },
+     "stream": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream"
+     },
+     "stream_continuous_usage_stats": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream Continuous Usage Stats"
+     },
+     "stream_include_usage": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream Include Usage"
+     },
+     "temperature": {
+      "default": 0.0,
+      "title": "Temperature",
+      "type": "number"
+     },
+     "timestamp_granularities[]": {
+      "default": [],
+      "items": {
+       "enum": [
+        "word",
+        "segment"
+       ],
+       "type": "string"
+      },
+      "title": "Timestamp Granularities[]",
+      "type": "array"
+     },
+     "to_language": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "To Language"
+     },
+     "top_k": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Top K"
+     },
+     "top_p": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Top P"
+     },
+     "use_beam_search": {
+      "default": false,
+      "title": "Use Beam Search",
+      "type": "boolean"
+     },
+     "vllm_xargs": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          },
+          {
+           "items": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "integer"
+             },
+             {
+              "type": "number"
+             }
+            ]
+           },
+           "type": "array"
+          }
+         ]
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Additional request parameters with (list of) string or numeric values, used by custom extensions.",
+      "title": "Vllm Xargs"
+     },
+     "watermarking": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Watermarking"
+     }
+    },
+    "required": [
+     "file"
+    ],
+    "title": "TranscriptionRequest",
+    "type": "object"
+   },
+   "TranslationRequest": {
+    "additionalProperties": true,
+    "properties": {
+     "file": {
+      "contentMediaType": "application/octet-stream",
+      "title": "File",
+      "type": "string"
+     },
+     "frequency_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": 0.0,
+      "title": "Frequency Penalty"
+     },
+     "hotwords": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Hotwords"
+     },
+     "include_stop_str_in_output": {
+      "default": false,
+      "title": "Include Stop Str In Output",
+      "type": "boolean"
+     },
+     "language": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Language"
+     },
+     "length_penalty": {
+      "default": 1.0,
+      "title": "Length Penalty",
+      "type": "number"
+     },
+     "max_completion_tokens": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Completion Tokens"
+     },
+     "min_p": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Min P"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model"
+     },
+     "n": {
+      "default": 1,
+      "title": "N",
+      "type": "integer"
+     },
+     "presence_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": 0.0,
+      "title": "Presence Penalty"
+     },
+     "prompt": {
+      "default": "",
+      "title": "Prompt",
+      "type": "string"
+     },
+     "repetition_penalty": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Repetition Penalty"
+     },
+     "response_format": {
+      "default": "json",
+      "enum": [
+       "json",
+       "text",
+       "srt",
+       "verbose_json",
+       "vtt"
+      ],
+      "title": "Response Format",
+      "type": "string"
+     },
+     "seed": {
+      "anyOf": [
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": -9.223372036854776e+18,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Seed"
+     },
+     "stream": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream"
+     },
+     "stream_continuous_usage_stats": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream Continuous Usage Stats"
+     },
+     "stream_include_usage": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": false,
+      "title": "Stream Include Usage"
+     },
+     "temperature": {
+      "default": 0.0,
+      "title": "Temperature",
+      "type": "number"
+     },
+     "to_language": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "To Language"
+     },
+     "top_k": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Top K"
+     },
+     "top_p": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Top P"
+     },
+     "use_beam_search": {
+      "default": false,
+      "title": "Use Beam Search",
+      "type": "boolean"
+     },
+     "vllm_xargs": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          },
+          {
+           "items": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "integer"
+             },
+             {
+              "type": "number"
+             }
+            ]
+           },
+           "type": "array"
+          }
+         ]
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Additional request parameters with (list of) string or numeric values, used by custom extensions.",
+      "title": "Vllm Xargs"
+     },
+     "watermarking": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Watermarking"
+     }
+    },
+    "required": [
+     "file"
+    ],
+    "title": "TranslationRequest",
+    "type": "object"
+   }
+  }
+ },
+ "info": {
+  "title": "FastAPI",
+  "version": "0.1.0"
+ },
+ "openapi": "3.1.0",
+ "paths": {
+  "/v1/audio/speech": {
+   "post": {
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/OpenAICreateSpeechRequest"
+       }
+      }
+     },
+     "required": true
+    }
+   }
+  },
+  "/v1/audio/transcriptions": {
+   "post": {
+    "requestBody": {
+     "content": {
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "$ref": "#/components/schemas/TranscriptionRequest"
+       }
+      }
+     },
+     "required": true
+    }
+   }
+  },
+  "/v1/audio/translations": {
+   "post": {
+    "requestBody": {
+     "content": {
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "$ref": "#/components/schemas/TranslationRequest"
+       }
+      }
+     },
+     "required": true
+    }
+   }
+  }
+ }
+}
