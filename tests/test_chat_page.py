@@ -11,15 +11,15 @@ import numpy as np
 import pytest
 from test_serve_chat import backends, client, replica  # noqa: F401  # fixtures
 
-import serve_tts
+import serve_chat
 
 NODE = shutil.which("node")
 RATE = 24000
 
 
 def opus_events(index, text, pieces):
-    """A sentence as the chat app relays Opus: TTS's streamed Ogg pages, one event per piece."""
-    encoder = serve_tts.StreamEncoder("opus", RATE)
+    """A sentence as the chat app sends Opus: the Ogg pages it encoded from each piece of PCM."""
+    encoder = serve_chat.OpusStream(RATE)
     noise = np.random.default_rng(index).normal(0, 0.1, pieces * 23040)
     pcm = (np.clip(noise, -1, 1) * 32767).astype("<i2")
     data = [encoder.feed(pcm[start : start + 23040].tobytes()) for start in range(0, pcm.size, 23040)]

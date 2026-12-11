@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speech to text</title>
+<style>
+body {font: 16px system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #18212c; background: #f8fafc}
+textarea, select, button, input {font: inherit; padding: .5rem; border: 1px solid #b7c3d0; border-radius: .4rem; box-sizing: border-box}
+textarea {width: 100%; min-height: 4rem} audio {width: 100%}
+button {background: #173b63; color: white; cursor: pointer} button:disabled {opacity: .6} #record.on {background: #dc2626} #stop {background: #6b7785}
+section, form {background: white; padding: 1.2rem; margin: 1rem 0; border-radius: .6rem; border: 1px solid #dce3eb}
+.field {display: grid; grid-template-columns: 12rem 1fr; gap: .2rem 1rem; margin: .6rem 0; align-items: start}
+.field label {font-family: ui-monospace, monospace; font-size: .9rem; padding-top: .5rem; overflow-wrap: anywhere}
+.field small {grid-column: 2; color: #526173}
+details {margin: .8rem 0} summary {cursor: pointer} pre {white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem}
+nav, .muted {color: #526173; font-size: .9rem} #message {color: #a32222} #text {white-space: pre-wrap; font-size: 1.1rem}
+#version {font-size: .75rem; font-weight: normal; color: #64748b}
+</style>
+<nav><a href="../">Voice chat</a> · <a href="../tts/">Text to speech</a></nav>
+<h1>Speech to text <span id="version">{{VERSION}}</span></h1>
+<p id="engine" class="muted">Loading engine details…</p>
+<form id="form">
+<p><label>Endpoint <select id="endpoint"></select></label></p>
+<p><button id="record" type="button">Record</button> or <input id="file" type="file" accept="audio/*,video/*"></p>
+<audio id="audio" controls hidden></audio>
+<div id="main"></div>
+<details><summary>All other parameters</summary><div id="more"></div></details>
+<p><button id="submit" disabled>Send</button> <button id="stop" type="button" hidden>Stop</button></p>
+<p class="muted">Every parameter comes from the engine's API schema; only the ones set are sent, with the audio as <code>file</code>. A recording is sent as 16 kHz WAV when it stops; Send sends the same audio again with the parameters as they are.</p>
+</form>
+<p id="message" role="status"></p>
+<section id="result" hidden>
+<p id="stats" class="muted"></p>
+<div id="text"></div>
+<details><summary>Response</summary><pre id="response"></pre></details>
+<details><summary>Request</summary><pre id="request"></pre></details>
+<details><summary>Response headers</summary><pre id="headers"></pre></details>
+</section>
+<script>
+{{CONSOLE}}
+const LANGUAGES = {{LANGUAGES}};
+const ENDPOINTS = {'/v1/audio/transcriptions': 'Transcription', '/v1/audio/translations': 'Translation to English'};
+const MAIN = ['language', 'prompt', 'response_format', 'stream', 'timestamp_granularities[]', 'temperature'];
+const RATE = 16000, MAX_SECONDS = 900;  // 15 min of 16 kHz WAV stays under the 32 MiB upload limit
+let spec, served, fields = [], clip = null, run, ctx, frames = null;
+
+function showForm() {
+  fields = buildForm(requestSchema(spec, $('endpoint').value), MAIN, $('main'), $('more'), {
+    file: {skip: true}, prompt: {long: true}, hotwords: {long: true}, language: {choices: LANGUAGES}, to_language: {choices: LANGUAGES},
+    model: {choices: served.data.map(m => m.id)},
+  });
+}
+
+async function initialize(models) {
+  [spec, served] = await Promise.all([getJSON('openapi.json'), models]);
+  for (const [path, label] of Object.entries(ENDPOINTS)) if (spec.paths[path]) $('endpoint').append(new Option(label, path));
+  showForm();
+}
+$('endpoint').onchange = showForm;
+
+function useClip(blob, name) {
+  clip = {blob, name};
+  Object.assign($('audio'), {src: URL.createObjectURL(blob), hidden: false});
+  $('submit').disabled = false;
+}
+$('file').onchange = () => { if ($('file').files[0]) useClip($('file').files[0], $('file').files[0].name); };
+
+// The form's values as multipart fields: a list repeats its field, and an object is sent as JSON.
+function formFields() {
+  const entries = [];
+  for (const field of fields) {
+    const value = field.read();
+    if (value === undefined) continue;
+    for (const item of field.kind === 'multi' ? value : [value]) entries.push([field.name, typeof item === 'object' ? JSON.stringify(item) : String(item)]);
+  }
+  return entries;
+}
+
+async function send() {
+  if (!clip) { $('message').textContent = 'Record or choose audio first.'; return; }
+  let entries;
+  try { entries = formFields(); } catch (err) { $('message').textContent = err.message; return; }
+  run?.abort();
+  const current = run = new AbortController(), path = $('endpoint').value.slice(1), started = performance.now();
+  const form = new FormData();
+  form.append('file', clip.blob, clip.name);
+  for (const [name, value] of entries) form.append(name, value);
+  $('message').textContent = '';
+  $('stats').textContent = 'Sending…';
+  $('text').textContent = $('response').textContent = $('headers').textContent = '';
+  $('request').textContent = [`POST ${path}`, `file: ${clip.name} (${clip.blob.size} bytes)`, ...entries.map(([k, v]) => `${k}: ${v.length > 200 ? v.slice(0, 200) + '…' : v}`)].join('\n');
+  $('result').hidden = false;
+  $('stop').hidden = false;
+  try {
+    const response = await fetch(path, {method: 'POST', body: form, signal: current.signal});
+    showHeaders($('headers'), response);
+    if (!response.ok) throw new Error(await errorText(response));
+    const type = response.headers.get('Content-Type') ?? '';
+    if (type.startsWith('text/event-stream')) {
+      const events = [];
+      await readEvents(response, event => {
+        if (event.error) throw new Error(event.error.message ?? JSON.stringify(event.error));
+        events.push(JSON.stringify(event));
+        $('text').textContent += event.choices?.[0]?.delta?.content ?? '';
+        $('response').textContent = events.join('\n');
+      });
+    } else if (type.includes('json')) {
+      const body = await response.json();
+      $('text').textContent = body.text ?? '';
+      $('response').textContent = JSON.stringify(body, null, 2);
+    } else {
+      $('text').textContent = $('response').textContent = await response.text();
+    }
+    $('stats').textContent = `${((performance.now() - started) / 1000).toFixed(2)} s` + ($('text').textContent.trim() ? '' : ' · nothing heard');
+  } catch (err) {
+    if (err.name !== 'AbortError') { $('message').textContent = err.message; $('stats').textContent = ''; }
+  } finally {
+    if (run === current) $('stop').hidden = true;
+  }
+}
+$('form').onsubmit = event => { event.preventDefault(); send(); };
+$('stop').onclick = () => { run?.abort(); $('stop').hidden = true; $('message').textContent = 'Stopped.'; };
+
+async function start() {
+  if (!ctx) {  // set up once; ctx is kept only when the microphone is ready, so a refusal can be retried
+    const audio = new AudioContext();
+    const media = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, channelCount: 1}});
+    const worklet = `registerProcessor('rec', class extends AudioWorkletProcessor {
+      process(inputs) { if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice(0)); return true; } });`;
+    await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], {type: 'application/javascript'})));
+    const recorder = new AudioWorkletNode(audio, 'rec');
+    recorder.port.onmessage = e => {
+      if (!frames) return;
+      frames.push(e.data);
+      if (frames.length * e.data.length >= audio.sampleRate * MAX_SECONDS) stopRecording();
+    };
+    audio.createMediaStreamSource(media).connect(recorder);
+    ctx = audio;
+  }
+  await ctx.resume();
+  frames = [];
+  $('record').textContent = 'Stop recording';
+  $('record').classList.add('on');
+  $('message').textContent = 'Recording…';
+}
+
+// The recording as 16 kHz WAV, each output sample the mean of the input samples it covers.
+function wav(frames, rate) {
+  const length = frames.reduce((n, f) => n + f.length, 0), ratio = rate / RATE;
+  const samples = new Float32Array(length);
+  let offset = 0;
+  for (const f of frames) { samples.set(f, offset); offset += f.length; }
+  const n = Math.floor(length / ratio), pcm = new DataView(new ArrayBuffer(n * 2));
+  for (let i = 0; i < n; i++) {
+    const from = Math.floor(i * ratio), to = Math.max(from + 1, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let j = from; j < to; j++) sum += samples[j];
+    pcm.setInt16(i * 2, Math.max(-1, Math.min(1, sum / (to - from))) * 0x7fff, true);
+  }
+  return wavBlob([new Uint8Array(pcm.buffer)], RATE);
+}
+
+function stopRecording() {
+  const recorded = frames;
+  frames = null;
+  $('record').textContent = 'Record';
+  $('record').classList.remove('on');
+  $('message').textContent = '';
+  if (recorded.reduce((n, f) => n + f.length, 0) < ctx.sampleRate * 0.3) { $('message').textContent = 'Too short'; return; }
+  useClip(wav(recorded, ctx.sampleRate), 'speech.wav');
+  send();
+}
+
+// Browsers remember a refusal for the site and then fail at once without asking again, so say where to undo it.
+function micError(err) {
+  return err.name === 'NotAllowedError'
+    ? 'Microphone blocked: allow it for this site in the browser (the icon by the address bar), then click Record again.'
+    : `Microphone unavailable: ${err.message}`;
+}
+
+$('record').onclick = async () => {
+  if (frames) { stopRecording(); return; }
+  try { await start(); } catch (err) { $('message').textContent = micError(err); }
+};
+
+const models = getJSON('v1/models');
+initialize(models).catch(err => { $('message').textContent = err.message; });
+engineLine(models).then(line => { $('engine').textContent = line; }, err => { $('engine').textContent = `Engine details unavailable: ${err.message}`; });
+</script>
+</html>

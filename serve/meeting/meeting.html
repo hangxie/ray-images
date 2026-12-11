@@ -192,10 +192,13 @@ async function startMeeting() {
   const socket = new WebSocket(url);
   // at: when the stream's first sample was recorded; its pieces' times count from there.
   const m = meeting = {socket, at: null, frames: [], length: 0, item: null, shown: null, live: null, stopping: false};
+  socket.onopen = () => {
+    if (m.stopping) flushStop(m);
+  };
   socket.onmessage = e => onMeetingEvent(m, JSON.parse(e.data));
   socket.onclose = e => {
     if (meeting !== m) return;
-    if (!m.stopping) entry(`Meeting connection closed${e.reason ? `: ${e.reason}` : ''}; recording stopped.`, clock(Date.now()), 'error');
+    entry(`Meeting connection closed${e.reason ? `: ${e.reason}` : ''}; recording stopped.`, clock(Date.now()), 'error');
     endMeeting();
   };
   keepAwake();
@@ -223,11 +226,14 @@ function sendFrames() {
 
 function stopMeeting() {
   if (!meeting || meeting.stopping) return;
-  if (meeting.socket.readyState !== WebSocket.OPEN) { meeting.socket.close(); endMeeting(); return; }
-  sendFrames();
   meeting.stopping = true;
-  meeting.socket.send(JSON.stringify({type: 'stop'}));
+  if (meeting.socket.readyState === WebSocket.OPEN) flushStop(meeting);
   meetingUi();
+}
+
+function flushStop(m) {
+  sendFrames();
+  m.socket.send(JSON.stringify({type: 'stop'}));
 }
 
 function clearLive(m) {

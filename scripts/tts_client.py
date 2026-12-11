@@ -1,6 +1,6 @@
 """Shared client for txt2mp3.py and txt2m4b.py: spreads paragraphs over every configured TTS endpoint.
 
-Each endpoint is a serve_tts app, called through its OpenAI-style API (`GET /v1/health`, `POST /v1/audio/speech`); its
+Model discovery uses `GET /v1/models`; synthesis uses `POST /v1/audio/speech`. Each endpoint's
 URL is the app's base, with or without `/v1`. Endpoints come from a TOML file (--endpoints, TTS_ENDPOINTS, or
 ~/.config/mlx-tts/endpoints.toml):
 
@@ -15,6 +15,7 @@ One worker per slot, all on one queue, so faster endpoints take more paragraphs.
 
 import collections
 import http.client
+import io
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+import wave
 
 DEFAULT_CONFIG = os.path.expanduser("~/.config/mlx-tts/endpoints.toml")
 # Fixed generation settings, sent with every paragraph and recorded in the output tags.
@@ -40,6 +42,9 @@ SETTINGS = {
 REQUEST_TIMEOUT = 900
 PROBE_TIMEOUT = 10
 BUSY_SECONDS = 5
+OMNI_SETTINGS = {"task_type": "Base", "seed": SETTINGS["seed"], "max_new_tokens": SETTINGS["max_tokens"]}
+
+
 # Backoff for an endpoint that stopped answering, doubling from the first to the last value.
 BACKOFF = (5, 300)
 # The run fails once every endpoint has failed this long, or a paragraph this many times on every endpoint left.
@@ -191,13 +196,20 @@ class Pool:
 
     def health(self, e):
         with OPENER.open(
-            urllib.request.Request(e.base + "/v1/health", headers=e.headers()), timeout=PROBE_TIMEOUT
+            urllib.request.Request(e.base + "/v1/models", headers=e.headers()), timeout=PROBE_TIMEOUT
         ) as resp:
-            e.health = json.loads(resp.read())
+            models = json.loads(resp.read()).get("data", [])
+        if any(model.get("id") == "tts" for model in models):
+            e.health = {"model": "tts", "speed": {"min": 0.25, "max": 4.0}}
+        else:
+            with OPENER.open(
+                urllib.request.Request(e.base + "/v1/health", headers=e.headers()), timeout=PROBE_TIMEOUT
+            ) as resp:
+                e.health = json.loads(resp.read())
         return e.health
 
     def probe(self):
-        """Check every endpoint's /health and return the replies; an endpoint that does not answer joins later."""
+        """Discover each endpoint's model and return the replies; an endpoint that does not answer joins later."""
         replies = []
         for e in self.endpoints:
             try:
@@ -299,13 +311,18 @@ class Pool:
             return
         with self.cond:
             if e.failing_since is not None:
-                print(f"[{e.name}] /v1/health answers again; resuming", flush=True)
+                print(f"[{e.name}] answers again; resuming", flush=True)
             e.failing_since, e.retry_at = None, 0.0
             self.cond.notify_all()
 
     def send(self, e, job):
         name = f"[{e.name}] {job.label}"
-        body = json.dumps({"input": job.text, "response_format": "wav", **self.request}).encode()
+        request = dict(self.request)
+        if e.health and e.health["model"] == "tts":
+            request = {key: request[key] for key in ("voice", "language", "speed") if key in request}
+            request.update(model="tts", **OMNI_SETTINGS)
+        body = json.dumps({"input": job.text, "response_format": "wav", **request}).encode()
+        started = time.monotonic()
         print(f"{name} {job.text[:60]}", flush=True)
         try:
             req = urllib.request.Request(e.base + "/v1/audio/speech", body, e.headers())
@@ -332,17 +349,22 @@ class Pool:
             return self.retry(e, job, f"HTTP {exc.code}: {http_error(exc)}")
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             return self.retry(e, job, str(getattr(exc, "reason", exc)) or type(exc).__name__)
+        try:
+            with wave.open(io.BytesIO(audio)) as wav:
+                seconds = wav.getnframes() / wav.getframerate()
+        except (EOFError, wave.Error) as exc:
+            return self.retry(e, job, f"invalid WAV: {exc}")
+        elapsed = time.monotonic() - started
         with open(job.path, "wb") as f:
             f.write(audio)
-        seconds = float(headers["X-Audio-Seconds"])
-        print(f"{name} {headers['X-Audio-Seconds']} s audio, RTF {headers['X-RTF']}", flush=True)
+        print(f"{name} {seconds:.2f} s audio in {elapsed:.2f} s", flush=True)
         if headers.get("X-Token-Limited") == "true":
             print(f"warning: {job.label} reached the token limit; check for truncation or repetition", file=sys.stderr)
         with self.cond:
             e.backoff, e.busy = BACKOFF[0], False
             e.done += 1
             e.audio += seconds
-            e.synthesis += float(headers["X-Synthesis-Seconds"])
+            e.synthesis += elapsed
             job.done = True
             self.remaining -= 1
             self.cond.notify_all()
@@ -387,6 +409,15 @@ def check_speed(replies, speed, error):
     for health in replies:
         if not health["speed"]["min"] <= speed <= health["speed"]["max"]:
             error(f"--speed must be between {health['speed']['min']} and {health['speed']['max']}")
+
+
+def generation_settings(replies):
+    """Record the generation options supported by the reachable endpoints."""
+    if all(reply["model"] == "tts" for reply in replies):
+        return OMNI_SETTINGS
+    if any(reply["model"] == "tts" for reply in replies):
+        return {**SETTINGS, "omni": OMNI_SETTINGS}
+    return SETTINGS
 
 
 def models(replies):

@@ -70,7 +70,7 @@ def main():
         "language": args.language,
         "speed": args.speed,
         "pause": args.pause,
-        **tts_client.SETTINGS,
+        **tts_client.generation_settings(replies),
     }
     comment = ";".join(f"{k}={v}" for k, v in settings.items())
 

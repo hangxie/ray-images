@@ -27,17 +27,11 @@ def arg(name, dockerfile=VOICE):
         ("ray", "RAY_VERSION"),
         ("torch", "TORCH_VERSION"),
         ("torchaudio", "TORCHAUDIO_VERSION"),
-        ("qwen-tts", "QWEN_TTS_VERSION"),
         ("silero-vad", "SILERO_VAD_VERSION"),
     ],
 )
 def test_voice_dockerfile_args(package, name):
     assert version(package).split("+")[0] == arg(name)
-
-
-def test_voice_transformers():
-    asserted = find(r"transformers\.__version__ == '([^']+)'")
-    assert version("transformers") == asserted
 
 
 def test_images_share_ray():

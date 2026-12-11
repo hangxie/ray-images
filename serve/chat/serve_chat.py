@@ -2,7 +2,7 @@
 
 `GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (NDJSON events, audio as `pcm` or `opus`).
 STT, the LLM and TTS are OpenAI-style URLs, so replicas are CPU-only. Worker threads call them; an interrupt shuts
-their sockets.
+their sockets. `GET /tts/` and `GET /stt/` are consoles for the TTS and STT APIs, relayed under the same prefixes.
 """
 
 import asyncio
@@ -10,9 +10,9 @@ import base64
 import contextlib
 import html
 import http.client
+import io
 import json
 import logging
-import math
 import os
 import queue
 import re
@@ -29,10 +29,10 @@ import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
-from scipy import signal
 from starlette.exceptions import HTTPException
 
 from caller_log import CallerLog
+from speech_languages import LANGUAGES
 
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT.parent / "VERSION"  # written by the image build, shared by all the apps
@@ -46,14 +46,50 @@ SYSTEM_PROMPT = (
 )
 HISTORY_MESSAGES = 20  # earlier turns are dropped so prompt processing stays short
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # a console request: STT's audio file, or TTS's reference audio as base64
 BACKEND_TIMEOUT = 120
 # how long to wait out a busy TTS (503/429)
 TTS_BUSY_WAIT = 20
 TTS_BUSY_STATUSES = (429, 503)
-TTS_SAMPLE_RATE = 24000  # OpenAI's pcm rate, for a TTS that doesn't send X-Sample-Rate
-PCM_SAMPLE_RATE = 16000
-# TTS response formats the page can play piece by piece; Opus is relayed as TTS's Ogg pages
+TTS_SAMPLE_RATE = 24000  # Omni's pcm rate; its SSE events don't carry one
+# What the page can play piece by piece: TTS's PCM as it comes, or Opus this replica encodes it into
 CODECS = ("pcm", "opus")
+# 32 kb/s: libsndfile's Opus bitrate is (1 - level) * 250 + 6 kb/s; its frames are always 20 ms
+OPUS_COMPRESSION = 0.896
+# libsndfile writes an Ogg page per 1 s of Opus by default, which would hold each piece back until the next
+OPUS_PAGE_MS = 50.0
+SFC_SET_OGG_PAGE_LATENCY = 0x1303  # sndfile.h; soundfile has no wrapper
+TTS_LANGUAGES = {
+    "english",
+    "chinese",
+    "japanese",
+    "korean",
+    "german",
+    "french",
+    "russian",
+    "portuguese",
+    "spanish",
+    "italian",
+}
+# What the TTS and STT consoles reach through this replica, with its token, by method and engine path; nothing else
+CONSOLE_PATHS = {
+    "tts": {
+        ("GET", "version"),
+        ("GET", "openapi.json"),
+        ("GET", "v1/models"),
+        ("GET", "v1/audio/voices"),
+        ("POST", "v1/audio/speech"),
+    },
+    "stt": {
+        ("GET", "version"),
+        ("GET", "openapi.json"),
+        ("GET", "v1/models"),
+        ("POST", "v1/audio/transcriptions"),
+        ("POST", "v1/audio/translations"),
+    },
+}
+# Not copied from an engine's answer: they describe that connection, not the content relayed
+HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "server", "date"}
 POOL_IDLE_PER_ORIGIN = 8  # idle keep-alive connections kept per backend; more are closed
 DRAIN_TIMEOUT = 5  # how long to wait for the rest of a TTS stream after its `done` before giving up on reuse
 
@@ -290,6 +326,55 @@ def auth(token):
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def console_page(name, languages):
+    """A console page with its version, shared script and language suggestions filled in."""
+    page = (ROOT / name).read_text().replace("{{VERSION}}", html.escape(VERSION))
+    page = page.replace("{{CONSOLE}}", (ROOT / "console.js").read_text())
+    return page.replace("{{LANGUAGES}}", json.dumps(languages).replace("</", "<\\/"))
+
+
+def engine_url(base, path):
+    """`base` is the engine's API URL, `/v1` included; a path outside `v1/` is from the engine's root."""
+    return base + path.removeprefix("v1") if path.startswith("v1/") else f"{base.removesuffix('/v1')}/{path}"
+
+
+async def relay(config, console, path, request):
+    """A console's call to its engine with the replica's token, answered as the engine streams it."""
+    import httpx  # replica only: the head never relays
+
+    if (request.method, path) not in CONSOLE_PATHS[console]:
+        return reply(404, {"error": "Not found"})
+    name = console.upper()
+    headers = auth(config["tokens"][name])
+    if "content-type" in request.headers:
+        headers["Content-Type"] = request.headers["content-type"]
+    try:
+        body = await read_body(request, MAX_UPLOAD_BYTES) if request.method == "POST" else None
+    except ValueError as exc:
+        return reply(400, {"error": str(exc)})
+    # A client per request: the answer outlives this call, and a shared one would outlive its event loop in tests.
+    client = httpx.AsyncClient(timeout=httpx.Timeout(BACKEND_TIMEOUT, connect=10))
+    url = engine_url(config[f"{console}_url"], path)
+    try:
+        answer = await client.send(
+            client.build_request(request.method, url, content=body, headers=headers), stream=True
+        )
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return reply(502, {"error": f"{name} unavailable: {exc}"})
+
+    async def relayed():
+        try:
+            async for data in answer.aiter_raw():
+                yield data
+        finally:  # also when the browser goes away, which closes the engine's request too
+            await answer.aclose()
+            await client.aclose()
+
+    kept = {key: value for key, value in answer.headers.items() if key.lower() not in HOP_HEADERS}
+    return StreamingResponse(relayed(), answer.status_code, headers=kept)
+
+
 def tts_get(pool, config, path):
     """GET a JSON document from the TTS service; a non-2xx answer (busy, down) raises BackendError."""
     while True:
@@ -418,7 +503,14 @@ def run_tts(config, turn, chunks, voice, language, codec):
         while (text := chunks.get()) is not None:
             if failed or turn.cancelled.is_set():
                 continue  # drain until the LLM worker finishes
-            request = {"input": text, "voice": voice, "language": language, "response_format": codec}
+            request = {
+                "model": "tts",
+                "task_type": "Base",
+                "input": text,
+                "voice": voice,
+                "language": language,
+                "response_format": "pcm",
+            }
             body = json.dumps({**request, "stream_format": "sse"}).encode()
             deadline = time.monotonic() + TTS_BUSY_WAIT
             try:
@@ -460,67 +552,72 @@ def finish(connection, response):
         response.read()
 
 
-class PCMResampler:
-    """Reduce PCM bandwidth with a causal filter whose state survives streamed pieces."""
+class OpusStream:
+    """One sentence's 16-bit PCM as a streamed Ogg Opus file; `feed` and `close` return the new whole Ogg pages."""
 
     def __init__(self, sample_rate):
-        self.sample_rate = min(sample_rate, PCM_SAMPLE_RATE)
-        common = math.gcd(sample_rate, self.sample_rate)
-        self.up, self.down = self.sample_rate // common, sample_rate // common
-        self.phase = 0
-        if self.up != self.down:
-            width = max(self.up, self.down)
-            self.taps = signal.firwin(20 * width + 1, 1 / width, window=("kaiser", 5.0)) * self.up
-            self.state = np.zeros(len(self.taps) - 1)
+        import soundfile as sf  # replica only: the head never encodes
+
+        self.buffer, self.sent = io.BytesIO(), 0
+        self.file = sf.SoundFile(
+            self.buffer, "w", sample_rate, 1, "OPUS", format="OGG", compression_level=OPUS_COMPRESSION
+        )
+        latency = sf._ffi.new("double*", OPUS_PAGE_MS)  # returns 0 whether or not it took; tests check the pages
+        sf._snd.sf_command(self.file._file, SFC_SET_OGG_PAGE_LATENCY, latency, sf._ffi.sizeof("double"))
 
     def feed(self, pcm):
-        if self.up == self.down:
-            return pcm
-        samples = np.frombuffer(pcm, dtype="<i2")
-        if not samples.size:
-            return b""
-        expanded = np.zeros(len(samples) * self.up)
-        expanded[:: self.up] = samples
-        filtered, self.state = signal.lfilter(self.taps, [1.0], expanded, zi=self.state)
-        output = filtered[self.phase :: self.down]
-        self.phase = (self.phase - len(expanded)) % self.down
-        return np.clip(np.rint(output), -32768, 32767).astype("<i2").tobytes()
+        self.file.write(np.frombuffer(pcm, dtype="<i2"))
+        return self.drain()
+
+    def close(self):
+        self.file.close()  # writes the last page; closing again does nothing
+        return self.drain()
+
+    def drain(self):
+        with self.buffer.getbuffer() as view:  # released before libsndfile writes again, so the buffer can grow
+            data = bytes(view[self.sent :])
+        self.sent += len(data)
+        return data
 
 
 def stream_tts(turn, response, index, text, codec):
-    """Forward each piece as an `audio` event, text on the first; False if the turn was cancelled.
+    """Forward TTS's PCM as `audio` events, text on the first; False if the turn was cancelled.
 
-    A `pcm` piece also has its length in seconds; an `opus` one is whole Ogg pages of one stream per chunk.
+    A `pcm` event is one piece as TTS sent it, with its sample rate and length; an `opus` one is the whole Ogg pages
+    encoded so far, one Ogg stream per chunk.
     """
-    sample_rate = int(response.getheader("X-Sample-Rate") or TTS_SAMPLE_RATE)
-    resampler = PCMResampler(sample_rate) if codec == "pcm" else None
+    opus = OpusStream(TTS_SAMPLE_RATE) if codec == "opus" else None
     part = 0
-    for line in response:
-        if turn.cancelled.is_set():
-            return False
-        if not line.startswith(b"data:"):
-            continue  # the blank line ending each event
-        event = json.loads(line[5:])
-        if event["type"] == "speech.audio.delta":
-            audio = {"type": "audio", "index": index, "part": part, "text": text if part == 0 else None}
-            if codec == "pcm":
-                assert resampler is not None
-                pcm = resampler.feed(base64.b64decode(event["audio"]))
-                seconds = len(pcm) / 2 / resampler.sample_rate
-                audio |= {
-                    "pcm": base64.b64encode(pcm).decode(),
-                    "sample_rate": resampler.sample_rate,
-                    "seconds": round(seconds, 2),
-                }
-            else:
-                audio |= {"opus": event["audio"]}
-            turn.emit(**audio)
-            part += 1
-        elif event["type"] == "error":
-            raise BackendError("TTS", 500, event["error"]["message"])
-        elif event["type"] == "speech.audio.done":
-            return True
-    raise BackendError("TTS", 502, "stream ended without finishing")
+
+    def emit(**audio):
+        nonlocal part
+        turn.emit(type="audio", index=index, part=part, text=text if part == 0 else None, **audio)
+        part += 1
+
+    try:
+        for line in response:
+            if turn.cancelled.is_set():
+                return False
+            if not line.startswith(b"data:"):
+                continue  # the blank line ending each event
+            event = json.loads(line[5:])
+            if event["type"] == "speech.audio.delta":
+                pcm = base64.b64decode(event["audio"])
+                if opus is None:
+                    seconds = round(len(pcm) / 2 / TTS_SAMPLE_RATE, 2)
+                    emit(pcm=event["audio"], sample_rate=TTS_SAMPLE_RATE, seconds=seconds)
+                elif pages := opus.feed(pcm):
+                    emit(opus=base64.b64encode(pages).decode())
+            elif event["type"] in ("speech.audio.error", "error"):
+                raise BackendError("TTS", 500, event["error"]["message"])
+            elif event["type"] == "speech.audio.done":
+                if opus is not None and (pages := opus.close()):
+                    emit(opus=base64.b64encode(pages).decode())
+                return True
+        raise BackendError("TTS", 502, "stream ended without finishing")
+    finally:
+        if opus is not None:
+            opus.close()
 
 
 def reply_language(text, detected=None):
@@ -531,7 +628,7 @@ def reply_language(text, detected=None):
         return "korean"
     if re.search(r"[一-鿿]", text):
         return "chinese"
-    return detected or None
+    return LANGUAGES.get(detected, detected) or None
 
 
 def system_prompt(prompt, language):
@@ -570,25 +667,30 @@ class Chat:
     def __init__(self, settings):
         self.config = settings
         self.pool = Pool()
-        self.languages = None  # TTS's languages, read from its /health on first use
-
-    def tts_languages(self):
-        """TTS's languages from its /health, cached once it answers."""
-        if self.languages is None:
-            try:
-                health = tts_get(self.pool, self.config, "/health")
-                if not isinstance(health, dict):
-                    raise ValueError("TTS /health is not a JSON object")
-                self.languages = set(health.get("languages") or ())
-            except (OSError, ValueError, BackendError):
-                return set()
-        return self.languages
 
     @api.get("/")
     def page(self):
         page = (ROOT / "chat.html").read_text().replace("{{VERSION}}", html.escape(VERSION))
         page = page.replace("{{AUDIO_STREAM}}", (ROOT.parent / "common" / "audio_stream.js").read_text())
         return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.get("/tts/")
+    def tts_page(self):
+        page = console_page("tts.html", ["auto", *sorted(TTS_LANGUAGES)])
+        return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.get("/stt/")
+    def stt_page(self):
+        page = console_page("stt.html", LANGUAGES)
+        return reply(200, page.encode(), "text/html; charset=utf-8")
+
+    @api.api_route("/tts/{path:path}", methods=["GET", "POST"])
+    async def tts_api(self, path: str, request: Request):
+        return await relay(self.config, "tts", path, request)
+
+    @api.api_route("/stt/{path:path}", methods=["GET", "POST"])
+    async def stt_api(self, path: str, request: Request):
+        return await relay(self.config, "stt", path, request)
 
     @api.get("/health")
     def health(self):
@@ -610,8 +712,8 @@ class Chat:
     async def voices(self):
         try:
             listed = await asyncio.to_thread(tts_get, self.pool, self.config, "/audio/voices")
-            voices = [v["id"] for v in listed["voices"]]
-            if not all(isinstance(v, str) for v in voices):
+            voices = listed["voices"]
+            if not isinstance(voices, list) or not all(isinstance(v, str) for v in voices):
                 raise ValueError("TTS /audio/voices has a voice without a string id")
         except (OSError, ValueError, TypeError, KeyError, BackendError) as exc:
             return reply(502, {"error": f"TTS unavailable: {exc}"})
@@ -670,7 +772,7 @@ class Chat:
                     yield line({"type": "done", "reply": "", "timings": timings})
                     return
             reply_in = reply_language(text, detected)
-            language = reply_in if reply_in in await asyncio.to_thread(self.tts_languages) else "auto"
+            language = reply_in if reply_in in TTS_LANGUAGES else "auto"
             messages = [
                 {"role": "system", "content": system_prompt(prompt, reply_in)},
                 *past,

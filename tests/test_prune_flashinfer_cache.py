@@ -59,6 +59,11 @@ def test_runs_on(found, arch, runs):
     assert prune.runs_on(found, arch) is runs
 
 
+def stub_providers(monkeypatch, *roots):
+    providers = [SimpleNamespace(jit_cache_dir=root, modules=remaining(root)) for root in roots]
+    monkeypatch.setattr(prune, "flashinfer_jit_cache", SimpleNamespace(get_jit_cache_providers=lambda: providers))
+
+
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     root = tmp_path / "jit_cache"
@@ -74,7 +79,7 @@ def cache(tmp_path, monkeypatch):
         (root / name / "lib").mkdir(parents=True)
         (root / name / "lib" / f"{name}.so").write_bytes(blob)
         (root / name / "README").write_text("not a library")
-    monkeypatch.setattr(prune, "flashinfer_jit_cache", SimpleNamespace(__file__=str(tmp_path / "__init__.py")))
+    stub_providers(monkeypatch, root)
     return root
 
 
@@ -103,6 +108,16 @@ def test_prune_refuses_to_empty_cache(tmp_path, monkeypatch):
     root = tmp_path / "jit_cache"
     (root / "sm90").mkdir(parents=True)
     (root / "sm90" / "a.so").write_bytes(elf(fatbin((prune.SASS, 90))))
-    monkeypatch.setattr(prune, "flashinfer_jit_cache", SimpleNamespace(__file__=str(tmp_path / "__init__.py")))
+    stub_providers(monkeypatch, root)
     with pytest.raises(SystemExit, match="refusing to leave an empty JIT cache"):
         prune.main(["8.6"])
+
+
+def test_prune_visits_each_provider(cache, tmp_path, monkeypatch):
+    second = tmp_path / "sm100_provider"
+    (second / "sampler").mkdir(parents=True)
+    (second / "sampler" / "sampler.so").write_bytes(elf(fatbin((prune.SASS, 100))))
+    stub_providers(monkeypatch, cache, second)
+    prune.main(["8.6"])
+    assert remaining(second) == []
+    assert remaining(cache) == ["host_only", "ptx75", "sm80", "sm86"]

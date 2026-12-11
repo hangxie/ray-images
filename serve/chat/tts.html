@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Text to speech</title>
+<style>
+body {font: 16px system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #18212c; background: #f8fafc}
+textarea, select, button, input {font: inherit; padding: .5rem; border: 1px solid #b7c3d0; border-radius: .4rem; box-sizing: border-box}
+textarea {width: 100%; min-height: 4rem} audio {width: 100%}
+button {background: #173b63; color: white; cursor: pointer} button:disabled {opacity: .6} #stop {background: #6b7785}
+section, form {background: white; padding: 1.2rem; margin: 1rem 0; border-radius: .6rem; border: 1px solid #dce3eb}
+.field {display: grid; grid-template-columns: 12rem 1fr; gap: .2rem 1rem; margin: .6rem 0; align-items: start}
+.field label {font-family: ui-monospace, monospace; font-size: .9rem; padding-top: .5rem; overflow-wrap: anywhere}
+.field small {grid-column: 2; color: #526173} .field input[type=file] {grid-column: 2}
+details {margin: .8rem 0} summary {cursor: pointer} pre {white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem}
+nav, .muted {color: #526173; font-size: .9rem} #message {color: #a32222}
+#version {font-size: .75rem; font-weight: normal; color: #64748b}
+</style>
+<nav><a href="../">Voice chat</a> · <a href="../stt/">Speech to text</a></nav>
+<h1>Text to speech <span id="version">{{VERSION}}</span></h1>
+<p id="engine" class="muted">Loading engine details…</p>
+<form id="form">
+<div id="main"></div>
+<details><summary>All other parameters of <code>POST /v1/audio/speech</code></summary><div id="more"></div></details>
+<p><button id="submit" disabled>Generate</button> <button id="stop" type="button" hidden>Stop</button></p>
+<p class="muted">Every parameter comes from the engine's API schema; only the ones set are sent. With <code>stream_format</code> (or <code>stream</code>), PCM or WAV plays as it arrives.</p>
+</form>
+<p id="message" role="status"></p>
+<section id="result" hidden>
+<p id="stats" class="muted"></p>
+<audio id="audio" controls hidden></audio>
+<p><a id="download" hidden>Download</a></p>
+<details><summary>Request</summary><pre id="request"></pre></details>
+<details><summary>Response headers</summary><pre id="headers"></pre></details>
+</section>
+<script>
+{{CONSOLE}}
+const LANGUAGES = {{LANGUAGES}};
+const MAIN = ['input', 'voice', 'language', 'response_format', 'stream_format', 'speed', 'seed', 'instructions'];
+let fields = [], run;
+
+async function initialize(models) {
+  const [spec, listed, served] = await Promise.all([getJSON('openapi.json'), getJSON('v1/audio/voices'), models]);
+  const voices = listed.voices, saved = localStorage.getItem('ttsVoice');
+  fields = buildForm(requestSchema(spec, '/v1/audio/speech'), MAIN, $('main'), $('more'), {
+    input: {long: true}, instructions: {long: true}, ref_text: {long: true}, ref_audio: {file: true},
+    voice: {choices: voices, value: voices.includes(saved) ? saved : voices[0] ?? ''},
+    language: {choices: LANGUAGES}, model: {choices: served.data.map(m => m.id)},
+  });
+  $('submit').disabled = false;
+}
+
+function stop() {
+  if (!run) return;
+  run.controller.abort();
+  for (const source of run.sources) { try { source.stop(); } catch {} }
+  run.context.close();
+  run = undefined;
+  $('stop').hidden = true;
+}
+
+$('stop').onclick = () => { stop(); $('message').textContent = 'Stopped.'; };
+
+$('form').onsubmit = async event => {
+  event.preventDefault();
+  stop();
+  let body;
+  try { body = collect(fields); } catch (err) { $('message').textContent = err.message; return; }
+  if (body.voice) localStorage.setItem('ttsVoice', body.voice);
+  // The audio context is made inside the click, so live audio may start later without another gesture.
+  const current = run = {controller: new AbortController(), context: new AudioContext(), sources: [], next: 0, rate: 24000};
+  const {context} = current, started = performance.now(), elapsed = () => (performance.now() - started) / 1000;
+  let firstAudio, seconds = 0;
+  const play = pcm => {  // after the previous piece
+    if (run !== current || !pcm.length) return;
+    const source = context.createBufferSource();
+    source.buffer = pcmBuffer(context, pcm, current.rate);
+    source.connect(context.destination);
+    const at = Math.max(current.next, context.currentTime + 0.05);
+    source.start(at);
+    current.next = at + source.buffer.duration;
+    current.sources.push(source);
+    seconds += source.buffer.duration;
+    firstAudio ??= elapsed();
+    $('stats').textContent = `First audio after ${firstAudio.toFixed(2)} s · ${seconds.toFixed(2)} s received`;
+  };
+  $('message').textContent = '';
+  $('stats').textContent = 'Generating…';
+  $('request').textContent = `POST v1/audio/speech\n${shown(body)}`;
+  $('headers').textContent = '';
+  $('result').hidden = false;
+  $('audio').hidden = $('download').hidden = true;
+  $('stop').hidden = false;
+  $('submit').disabled = true;
+  try {
+    await context.resume();
+    const response = await fetch('v1/audio/speech', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), signal: current.controller.signal,
+    });
+    showHeaders($('headers'), response);
+    if (!response.ok) throw new Error(await errorText(response));
+    current.rate = Number(response.headers.get('X-Audio-Sample-Rate')) || body.sample_rate || 24000;
+    const type = response.headers.get('Content-Type') ?? '', sse = type.startsWith('text/event-stream');
+    let clip, extension = body.response_format ?? 'wav';
+    if (sse || body.stream_format === 'audio' || body.stream === true) {
+      const pcm = pcmReader(), parts = [], take = bytes => { const piece = pcm.feed(bytes); parts.push(piece); play(piece); };
+      if (sse) {
+        let finished = false;
+        await readEvents(response, event => {
+          if (event.type === 'speech.audio.delta') take(base64Bytes(event.audio));
+          else if (event.type === 'speech.audio.done') finished = true;
+          else if (event.error) throw new Error(event.error.message ?? JSON.stringify(event.error));
+        });
+        if (!finished) throw new Error('The stream ended without speech.audio.done');
+      } else {
+        const reader = response.body.getReader();
+        for (let chunk; !(chunk = await reader.read()).done;) take(chunk.value);
+      }
+      clip = wavBlob(parts, current.rate);
+      extension = 'wav';
+      $('stats').textContent = `First audio after ${(firstAudio ?? 0).toFixed(2)} s · ${seconds.toFixed(2)} s audio in ${elapsed().toFixed(2)} s`;
+    } else {
+      clip = await response.blob();
+      if (extension === 'pcm') { clip = wavBlob([new Uint8Array(await clip.arrayBuffer())], current.rate); extension = 'wav'; }
+      const audioSeconds = Number(response.headers.get('X-Audio-Duration-Seconds'));
+      $('stats').textContent = audioSeconds
+        ? `${audioSeconds.toFixed(2)} s audio in ${elapsed().toFixed(2)} s · RTF ${(elapsed() / audioSeconds).toFixed(2)}`
+        : `Done in ${elapsed().toFixed(2)} s`;
+    }
+    if (run !== current) return;
+    const url = URL.createObjectURL(clip);
+    Object.assign($('audio'), {src: url, hidden: false});
+    Object.assign($('download'), {href: url, download: `speech.${extension}`, hidden: false});
+    if (!current.sources.length) $('audio').play().catch(() => {});
+    setTimeout(() => { if (run === current) $('stop').hidden = true; }, Math.max(0, current.next - context.currentTime) * 1000);
+  } catch (err) {
+    if (run === current && err.name !== 'AbortError') { $('message').textContent = err.message; $('stats').textContent = ''; stop(); }
+  } finally {
+    $('submit').disabled = false;
+  }
+};
+
+const models = getJSON('v1/models');
+initialize(models).catch(err => { $('message').textContent = err.message; });
+engineLine(models).then(line => { $('engine').textContent = line; }, err => { $('engine').textContent = `Engine details unavailable: ${err.message}`; });
+</script>
+</html>

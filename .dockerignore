@@ -2,9 +2,10 @@
 # out of the build context
 *
 !scripts/prune_flashinfer_cache.py
+!docker/vllm/whisper.patch
+!docker/vllm/verbose-eos.patch
+!docker/vllm/whisper-prompt.patch
 !serve/common/
-!serve/tts/
-!serve/stt/
 !serve/chat/
 !serve/meeting/
 **/__pycache__

@@ -1,0 +1,144 @@
+--- a/vllm/inputs/engine.py
++++ b/vllm/inputs/engine.py
+@@ -2,7 +2,7 @@
+ 
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-from collections.abc import Mapping, Sequence
++from collections.abc import Callable, Mapping, Sequence
+ from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias, assert_never
+ 
+ from typing_extensions import TypedDict
+@@ -317,8 +317,14 @@
+     encoder_input: SingletonInput,
+     decoder_input: SingletonInput | None,
+     decoder_start_token_id: int,
+-    skip_decoder_start_token: bool = False,
++    skip_decoder_start_token: bool | Callable[[list[int]], bool] = False,
+ ) -> EncoderDecoderInput:
++    """Combine the encoder and decoder inputs into an encoder-decoder input.
++
++    `decoder_start_token_id` is prepended to the decoder prompt when it is
++    missing, unless `skip_decoder_start_token` is set. Pass a predicate on
++    the decoder prompt token IDs instead of a constant to decide per input.
++    """
+     enc_input = _validate_enc_input(encoder_input)
+ 
+     if decoder_input is None:
+@@ -347,6 +353,11 @@
+     else:
+         assert_never(enc_input)
+ 
++    if callable(skip_decoder_start_token):
++        skip_decoder_start_token = skip_decoder_start_token(
++            dec_input_new["prompt_token_ids"]
++        )
++
+     if not skip_decoder_start_token:
+         dec_input_new["prompt_token_ids"] = _prepare_decoder_input_ids_for_generation(
+             dec_input_new["prompt_token_ids"],
+--- a/vllm/model_executor/models/whisper.py
++++ b/vllm/model_executor/models/whisper.py
+@@ -742,6 +742,19 @@
+ 
+ 
+ class WhisperMultiModalProcessor(EncDecMultiModalProcessor[WhisperProcessingInfo]):
++    def should_skip_decoder_start_token(
++        self,
++        decoder_prompt_token_ids: list[int],
++    ) -> bool:
++        # A prompted decoder input opens with `<|startofprev|>`, ahead of the
++        # SOT sequence (reference layout), so nothing may be prepended to it.
++        tokenizer = self.info.ctx.tokenizer
++        if tokenizer is None or not decoder_prompt_token_ids:
++            return False
++
++        startofprev_id = tokenizer.convert_tokens_to_ids("<|startofprev|>")
++        return decoder_prompt_token_ids[0] == startofprev_id
++
+     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
+         return self.dummy_inputs.get_dummy_text(mm_counts)
+ 
+@@ -858,7 +871,7 @@
+         stt_config = stt_params.stt_config
+         language = stt_params.language
+         task_type = stt_params.task_type
+-        request_prompt = stt_params.request_prompt
++        request_prompt = stt_params.request_prompt.strip()
+ 
+         if language is None:
+             raise ValueError(
+@@ -866,7 +879,7 @@
+             )
+ 
+         decoder_text = (
+-            f"<|prev|>{request_prompt}" if request_prompt else ""
++            f"<|startofprev|> {request_prompt}" if request_prompt else ""
+         ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
+ 
+         return ExplicitEncoderDecoderPrompt(
+--- a/vllm/multimodal/processing/processor.py
++++ b/vllm/multimodal/processing/processor.py
+@@ -1856,7 +1856,20 @@
+ 
+ class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):
+     skip_decoder_start_token: bool = False
++    """Set this if the decoder prompt always carries its complete prefix,
++    so the decoder start token must not be prepended to it."""
+ 
++    def should_skip_decoder_start_token(
++        self,
++        decoder_prompt_token_ids: list[int],
++    ) -> bool:
++        """Whether to leave the decoder start token out of this decoder prompt.
++
++        Override this instead of setting `skip_decoder_start_token` if only
++        some decoder prompts carry their complete prefix.
++        """
++        return self.skip_decoder_start_token
++
+     @abstractmethod
+     def create_encoder_prompt(
+         self,
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -1185,13 +1185,18 @@
+         self._truncate_expanded_prompt(engine_input, tok_params)
+         return engine_input
+ 
+-    def _get_skip_decoder_start_token(self) -> bool:
+-        """Whether the multimodal processor supplies a complete decoder prefix."""
++    def _should_skip_decoder_start_token(
++        self,
++        decoder_prompt_token_ids: list[int],
++    ) -> bool:
++        """Whether the decoder prompt already carries its complete prefix."""
+         if self.mm_processor is not None:
+             from vllm.multimodal.processing import EncDecMultiModalProcessor
+ 
+             if isinstance(self.mm_processor, EncDecMultiModalProcessor):
+-                return self.mm_processor.skip_decoder_start_token
++                return self.mm_processor.should_skip_decoder_start_token(
++                    decoder_prompt_token_ids
++                )
+         return False
+ 
+     def _process_enc_dec(
+@@ -1213,7 +1218,7 @@
+                 else self._process_singleton(dec_prompt, skip_mm_cache=skip_mm_cache)
+             ),
+             decoder_start_token_id=self.get_dec_start_token_id(),
+-            skip_decoder_start_token=self._get_skip_decoder_start_token(),
++            skip_decoder_start_token=self._should_skip_decoder_start_token,
+         )
+ 
+     async def _process_enc_dec_async(
+@@ -1240,7 +1245,7 @@
+             encoder_input=encoder_input,
+             decoder_input=decoder_input,
+             decoder_start_token_id=self.get_dec_start_token_id(),
+-            skip_decoder_start_token=self._get_skip_decoder_start_token(),
++            skip_decoder_start_token=self._should_skip_decoder_start_token,
+         )
+ 
+     def process_for_engine(

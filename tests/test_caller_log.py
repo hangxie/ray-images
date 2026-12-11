@@ -9,8 +9,6 @@ from starlette.websockets import WebSocketDisconnect
 
 import serve_chat
 import serve_meeting
-import serve_stt
-import serve_tts
 from caller_log import CallerLog, clean
 
 
@@ -44,7 +42,7 @@ def lines(caplog):
     return [r.getMessage() for r in caplog.records if r.name == "ray.serve"]
 
 
-@pytest.mark.parametrize("module", [serve_tts, serve_stt, serve_chat, serve_meeting])
+@pytest.mark.parametrize("module", [serve_chat, serve_meeting])
 def test_every_app_logs_callers(module):
     assert any(m.cls is CallerLog for m in module.api.user_middleware)
 

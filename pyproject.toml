@@ -1,12 +1,10 @@
-# Development environment for linting and CPU tests (`make dev`). The images are built by docker/*/Dockerfile with
-# pip; this mirrors the voice image (Ray, torch, qwen-tts's transformers 4.57.3) closely enough to import and exercise
-# the Serve apps and the CUDA-graph bodies on CPU.
 [project]
 name = "ray-images"
 version = "0"
 requires-python = "==3.12.*"
 dependencies = [
-    "qwen-tts==0.1.1",
+    "httpx",
+    "onnxruntime",
     "ray[serve]==2.59.0",
     "scipy>=1.14.0",
     "silero-vad==6.3",
@@ -19,7 +17,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx",
     "mypy",
     "packaging",
     "pytest",
@@ -43,7 +40,7 @@ explicit = true
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["serve/common", "serve/tts", "serve/stt", "serve/chat", "serve/meeting", "serve", "scripts"]
+src = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PIE", "RUF"]
@@ -56,17 +53,17 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PIE", "RUF"]
 python_version = "3.12"
 check_untyped_defs = true
 files = ["serve", "scripts", "tests"]
-mypy_path = ["serve/common", "serve/tts", "serve/stt", "serve/chat", "serve/meeting", "serve", "scripts", "tests"]
+mypy_path = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts", "tests"]
 explicit_package_bases = true
 
 # No type information; flashinfer_jit_cache only exists in the image
 [[tool.mypy.overrides]]
-module = ["flashinfer_jit_cache", "qwen_tts.*", "silero_vad", "soundfile"]
+module = ["flashinfer_jit_cache", "silero_vad", "soundfile"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["serve/common", "serve/tts", "serve/stt", "serve/chat", "serve/meeting", "serve", "scripts"]
+pythonpath = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts"]
 addopts = ["-ra", "--strict-markers"]
 filterwarnings = [
     "ignore::DeprecationWarning",
