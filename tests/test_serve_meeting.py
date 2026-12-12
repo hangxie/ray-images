@@ -385,6 +385,34 @@ def test_only_final_segments_are_timed(client, replica, monkeypatch):
     assert calls.count(True) == 1 and calls[-1]  # previews untimed, the piece's segment timed
 
 
+def test_stream_skips_previews_when_disabled(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1.0)
+    events = stream(client, np.concatenate([speech(6.0), silence(1.0)]), "?previews=0")
+    assert not any(e["type"] == "partial" for e in events)
+    assert [e["type"] for e in events] == ["segment", "done"]
+
+
+def test_stream_transcribes_file_sized_chunks_with_speakers(client, replica):
+    one, two = {"speaker": 1, "overlap": False}, {"speaker": 2, "overlap": False}
+
+    class TwoTurns:
+        def turns(self, audio, profiles):
+            half = len(audio) // 2
+            return [(0, half, one), (half, len(audio), two)]
+
+    replica.diarizer = TwoTurns()
+    audio = speech(4.0)
+    events: list[dict] = []
+    with client.websocket_connect("/api/stream?previews=0") as ws:
+        for i in range(0, len(audio), 32000):  # 2 s chunks, as file upload sends
+            ws.send_bytes(pcm(audio[i : i + 32000]))
+        ws.send_text(json.dumps({"type": "stop"}))
+        while not events or events[-1]["type"] != "done":
+            events.append(ws.receive_json())
+    assert [e["type"] for e in events] == ["segment", "segment", "done"]
+    assert [(e["speaker"], e["start"], e["end"]) for e in events[:2]] == [(1, 0.0, 2.0), (2, 2.0, 4.0)]
+
+
 def page_languages(page):
     found = re.search(r"const LANGUAGE_CODES = (\{.*?\});", page)
     assert found
