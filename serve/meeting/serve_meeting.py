@@ -32,6 +32,8 @@ CONTEXT_BYTES = 400
 # Whisper sometimes ends at once after a long prompt, though the audio is speech; the retry sends this much of it.
 RETRY_BYTES = 100
 MIN_TURN_SECONDS = 0.5
+# Whisper misdetects language on very short clips; auto-detect only runs from this length up.
+MIN_DETECT_SECONDS = 2.0
 
 logger = logging.getLogger("ray.serve")
 api = FastAPI()
@@ -242,10 +244,11 @@ class Meeting:
         """Live transcription of one long recording or uploaded audio stream.
 
         In: 16 kHz mono 16-bit LE PCM as binary messages, then `{"type": "stop"}`. Out: a `segment` (start, end,
-        text, language, paragraph, seconds) per piece with text, `error` for a failed piece, then `done`. Each piece
-        is prompted with the text before it and keeps the first piece's language. A `partial` (start, text) previews
-        the running piece about every PARTIAL_SECONDS while no final piece is queued; its `segment` replaces it.
-        Pass `previews=0` to skip previews.
+        text, language, paragraph, seconds) per piece with text, `error` for a failed piece, then `done`. Without a
+        fixed language, parts of at least MIN_DETECT_SECONDS detect their own language and shorter ones reuse the last;
+        each part is prompted with prior text in that language. A `partial` (start, text) previews the running piece
+        about every PARTIAL_SECONDS while no final piece is queued; its `segment` replaces it. Pass `previews=0` to
+        skip previews.
         """
         await websocket.accept()
         value = websocket.query_params.get("language", "").strip().lower()
@@ -256,7 +259,9 @@ class Meeting:
             return
         previews = websocket.query_params.get("previews", "1") != "0"
         segmenter, pieces = Segmenter(await asyncio.to_thread(self.detector)), asyncio.Queue[dict | None](maxsize=8)
-        state = {"language": language, "context": ""}
+        fixed = language
+        last_language: str | None = language
+        contexts: dict[str | None, str] = {}
         counts = {"pieces": 0, "segments": 0, "partials": 0}
 
         profiles: list[np.ndarray] = []
@@ -269,6 +274,7 @@ class Meeting:
                 return None
 
         async def transcriber():
+            nonlocal last_language
             while (piece := await pieces.get()) is not None:
                 counts["pieces"] += 1
                 started = time.perf_counter()
@@ -277,11 +283,17 @@ class Meeting:
                 # One Whisper request per speaker turn, so text never spans a change of speaker; the prompt carries
                 # the words before it.
                 for offset, audio, labels in speaker_parts(piece["audio"], turns):
+                    req_lang = fixed or (None if len(audio) >= MIN_DETECT_SECONDS * SAMPLE_RATE else last_language)
+                    prompt = contexts.get(req_lang or last_language, "")
                     try:
-                        segments, found = await self.transcribe(audio, state["language"], state["context"], timed=True)
-                        short = context_tail(state["context"] or "", RETRY_BYTES)
-                        if not any(t for _, _, t in segments) and short != state["context"]:
-                            segments, found = await self.transcribe(audio, state["language"], short, timed=True)
+                        segments, found = await self.transcribe(audio, req_lang, prompt, timed=True)
+                        # A prompt from the previous language can bias the new one; retry once with its own context.
+                        if req_lang is None and prompt and found and found != last_language:
+                            prompt = contexts.get(found, "")
+                            segments, found = await self.transcribe(audio, found, prompt, timed=True)
+                        short = context_tail(prompt, RETRY_BYTES)
+                        if not any(t for _, _, t in segments) and short != prompt:
+                            segments, found = await self.transcribe(audio, found or req_lang, short, timed=True)
                     except Exception as exc:
                         logger.exception("Transcription failed")
                         await websocket.send_json({"type": "error", "message": str(exc)})
@@ -290,7 +302,8 @@ class Meeting:
                     text = " ".join(text.strip() for _, _, text in segments).strip()
                     if not text:
                         continue
-                    state["language"], state["context"] = found, context_tail(f"{state['context']} {text}".strip())
+                    last_language = found
+                    contexts[found] = context_tail(f"{contexts.get(found, '')} {text}".strip())
                     begin = piece["start"] + offset / SAMPLE_RATE
                     for start, end, run_text in segments:
                         event = {"type": "segment", "start": round(begin + start, 2), "end": round(begin + end, 2)}
@@ -301,7 +314,8 @@ class Meeting:
 
         async def preview(current):
             try:
-                segments, _ = await self.transcribe(current["audio"], state["language"], state["context"])
+                lang = fixed or last_language
+                segments, _ = await self.transcribe(current["audio"], lang, contexts.get(lang, ""))
             except Exception:
                 logger.exception("Preview failed")
                 return
