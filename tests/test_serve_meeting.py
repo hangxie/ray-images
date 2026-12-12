@@ -186,8 +186,70 @@ def test_stream_transcribes_pieces_with_context(client, replica):
         {"type": "segment", "start": 10.78, "end": 12.0, "text": "Piece 3.", "language": "french", "paragraph": False},
         {"type": "done"},
     ]
-    # Each piece gets the text so far as its prompt, and the language found in the first.
-    assert prompts == [("", None), ("Piece 1.", "fr"), ("Piece 1. Piece 2.", "fr")]
+    # Each piece gets the text so far as its prompt; parts at least MIN_DETECT_SECONDS re-detect, shorter ones reuse.
+    assert prompts == [("", None), ("Piece 1.", None), ("Piece 1. Piece 2.", "fr")]
+
+
+def test_stream_switches_language_and_keeps_context_per_language(client, replica):
+    calls: list[tuple[str | None, str]] = []
+    # Piece 1 is en, piece 2 switches to zh (and retries without the en prompt), piece 3 switches back to en.
+    detected = ["en", "zh", "en"]
+    piece = 0
+
+    async def transcribe(audio, language, prompt="", **_):
+        nonlocal piece
+        calls.append((language, prompt))
+        if language is None:
+            lang = detected[piece]
+            piece += 1
+        else:
+            lang = language
+        if lang == "zh":
+            text = "污染" if "Hello." in prompt else "你好。"
+        else:
+            text = "Polluted" if "你好。" in prompt else ("Back." if "Hello." in prompt else "Hello.")
+        return [(0.0, len(audio) / 16000, text)], lang
+
+    replica.transcribe = transcribe
+    audio = np.concatenate([speech(5.5), silence(3.0), speech(5.5), silence(3.0), speech(5.5)])
+    events = [e for e in stream(client, audio) if e["type"] == "segment"]
+    assert [(e["language"], e["text"]) for e in events] == [
+        ("english", "Hello."),
+        ("chinese", "你好。"),
+        ("english", "Back."),
+    ]
+    assert calls == [
+        (None, ""),
+        (None, "Hello."),
+        ("zh", ""),
+        (None, "你好。"),
+        ("en", "Hello."),
+    ]
+
+
+def test_stream_fixed_language_never_redetects(client, replica):
+    audio = np.concatenate([speech(5.5), silence(3.0), speech(5.5)])
+    events = [e for e in stream(client, audio, "?language=zh") if e["type"] == "segment"]
+    assert [e["language"] for e in events] == ["chinese", "chinese"]
+    assert [lang for _, lang in replica.calls] == ["zh", "zh"]
+
+
+def test_stream_previews_reuse_last_detected_language(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1.0)
+    calls: list[tuple[bool, str | None]] = []
+
+    async def transcribe(audio, language, prompt="", timed=False, **_):
+        calls.append((timed, language))
+        return [(0.0, len(audio) / 16000, "你好。")], language or "zh"
+
+    replica.transcribe = transcribe
+    stream(client, np.concatenate([speech(6.0), silence(1.0), speech(6.0), silence(1.0)]))
+    finals = [i for i, (timed, _) in enumerate(calls) if timed]
+    assert len(finals) == 2
+    # Both final pieces detect fresh; previews after the first final reuse its detected language.
+    assert calls[finals[0]] == (True, None) and calls[finals[1]] == (True, None)
+    later_previews = [lang for timed, lang in calls[finals[0] + 1 : finals[1]] if not timed]
+    assert later_previews and all(lang == "zh" for lang in later_previews)
 
 
 @pytest.mark.parametrize(("text", "kept"), [("word " * 200, 399), ("今天天气很好。" * 100, 133)])
