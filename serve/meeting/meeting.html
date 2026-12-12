@@ -19,7 +19,7 @@
   #meeting { width: 100%; padding: 1.2rem; font-size: 1.1rem; border-radius: .8rem; border: none; background: #2563eb; color: white; }
   #meeting.on { background: #dc2626; }
   #meeting:disabled { opacity: .7; }
-  .actions { display: flex; gap: .5rem; margin-top: .75rem; }
+  .actions { display: flex; gap: .5rem; margin-top: .75rem; flex-wrap: wrap; }
   #status { font-size: .85rem; color: #475569; margin-top: .5rem; min-height: 1.2em; }
   #meter { height: 4px; background: #e2e8f0; border-radius: 2px; margin-top: .4rem; overflow: hidden; visibility: hidden; }
   #meter.on { visibility: visible; }
@@ -46,6 +46,8 @@
 <button id="meeting" type="button">Start meeting</button>
 <div id="meter"><div id="level"></div></div>
 <div class="actions">
+  <button id="upload" type="button">Upload audio</button>
+  <input id="file" type="file" accept="audio/*,video/*" hidden>
   <button id="copy" type="button">Copy</button>
   <button id="download" type="button">Download</button>
   <button id="subtitles" type="button">Subtitles (.vtt)</button>
@@ -55,22 +57,37 @@
 <script>
 const $ = id => document.getElementById(id);
 const TARGET_RATE = 16000;
+const FILE_CHUNK_SECONDS = 2;
+const MAX_BUFFERED = 256 * 1024;  // pause file streaming while the WebSocket send buffer drains
 let ctx, recorder, wakeLock = null;
 const meter = {at: 0, peak: 0};
 // The running stream to api/stream (STT), or null when off.
 let meeting = null;
-// The transcript survives a reload: [{at, text, meta, segments: [{start, end, text}]}], times in ms since the epoch.
+// The transcript survives a reload: [{at, offset, text, meta, segments: [{start, end, text}]}], times in ms.
 let transcript = JSON.parse(localStorage.getItem('transcript') || '[]');
 
 function status(text) { $('status').textContent = text; }
+function mediaTime(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000)), pad = n => String(n).padStart(2, '0');
+  const h = Math.floor(total / 3600), m = Math.floor(total / 60) % 60, s = total % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+function clock(at) { return new Date(at).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); }
+function formatTime(at, offset) { return offset ? mediaTime(at) : clock(at); }
 function idleStatus() {
   if (!meeting) { status(''); return; }
+  if (meeting.file) {
+    if (meeting.decoding) { status(`Decoding ${meeting.file}…`); return; }
+    const total = mediaTime(meeting.duration * 1000), done = mediaTime(meeting.progress * 1000);
+    const pct = meeting.duration > 0 ? Math.min(100, Math.round(meeting.progress / meeting.duration * 100)) : 0;
+    status(`Transcribing ${meeting.file}… ${done} / ${total} (${pct}%)`);
+    return;
+  }
   const seconds = Math.floor((Date.now() - (meeting.at ?? Date.now())) / 1000);
   const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   status(meeting.stopping ? 'Transcribing the rest…' : `Recording ${time}`);
 }
 function save() { localStorage.setItem('transcript', JSON.stringify(transcript)); }
-function clock(at) { return new Date(at).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); }
 
 function entry(text, meta, className = 'entry') {
   const div = document.createElement('div');
@@ -128,7 +145,7 @@ async function start() {
   const mic = ctx.createMediaStreamSource(media);
   recorder = new AudioWorkletNode(ctx, 'rec');
   recorder.port.onmessage = e => {
-    if (!meeting) return;
+    if (!meeting || meeting.file) return;
     queueFrame(e.data);
     showLevel(e.data);
   };
@@ -156,8 +173,17 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', keepAwake);
 
-function downsample(samples, rate) {
-  if (rate <= TARGET_RATE) return samples;
+function resample(samples, rate) {
+  if (rate === TARGET_RATE) return samples;
+  if (rate < TARGET_RATE) {
+    const ratio = rate / TARGET_RATE, out = new Float32Array(Math.round(samples.length / ratio));
+    for (let i = 0; i < out.length; i++) {
+      const pos = i * ratio, idx = Math.floor(pos), frac = pos - idx;
+      const a = samples[Math.min(idx, samples.length - 1)], b = samples[Math.min(idx + 1, samples.length - 1)];
+      out[i] = a + (b - a) * frac;
+    }
+    return out;
+  }
   const ratio = rate / TARGET_RATE, out = new Float32Array(Math.floor(samples.length / ratio));
   for (let i = 0; i < out.length; i++) {
     const from = Math.floor(i * ratio), to = Math.min(samples.length, Math.floor((i + 1) * ratio));
@@ -168,11 +194,28 @@ function downsample(samples, rate) {
   return out;
 }
 
+function toPcm(samples, rate) {
+  const resampled = resample(samples, rate), pcm = new Int16Array(resampled.length);
+  for (let i = 0; i < resampled.length; i++) pcm[i] = Math.max(-1, Math.min(1, resampled[i])) * 0x7fff;
+  return pcm;
+}
+
+function streamUrl(params = {}) {
+  const url = new URL('api/stream', location.href), lang = language();
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (lang) url.searchParams.set('language', lang);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  return url;
+}
+
 function meetingUi() {
-  $('meeting').textContent = meeting ? (meeting.stopping ? 'Finishing…' : 'Stop meeting') : 'Start meeting';
+  const uploading = !!meeting?.file;
+  $('meeting').textContent = uploading ? 'Cancel' : meeting ? (meeting.stopping ? 'Finishing…' : 'Stop meeting') : 'Start meeting';
   $('meeting').classList.toggle('on', !!meeting);
-  $('meeting').disabled = !!meeting?.stopping;
+  $('meeting').disabled = !uploading && !!meeting?.stopping;
+  $('upload').disabled = !!meeting;
   $('meter').classList.toggle('on', !!meeting);
+  if (!meeting) $('level').style.width = '0';
   idleStatus();
 }
 
@@ -186,10 +229,7 @@ function micError(err) {
 async function startMeeting() {
   if (!recorder) { try { await start(); } catch (err) { status(micError(err)); return; } }
   await ctx.resume();
-  const url = new URL('api/stream', location.href), lang = language();
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  if (lang) url.searchParams.set('language', lang);
-  const socket = new WebSocket(url);
+  const socket = new WebSocket(streamUrl());
   // at: when the stream's first sample was recorded; its pieces' times count from there.
   const m = meeting = {socket, at: null, frames: [], length: 0, item: null, shown: null, live: null, stopping: false};
   socket.onopen = () => {
@@ -203,6 +243,84 @@ async function startMeeting() {
   };
   keepAwake();
   meetingUi();
+}
+
+async function decodeAudio(bytes) {
+  let decoder;
+  try { decoder = new OfflineAudioContext(1, 1, TARGET_RATE); }
+  catch { decoder = ctx = ctx || new AudioContext(); }
+  return decoder.decodeAudioData(bytes);
+}
+
+function monoSlice(buffer, start, end) {
+  const length = end - start, channels = buffer.numberOfChannels;
+  if (channels === 1) return buffer.getChannelData(0).subarray(start, end);
+  const out = new Float32Array(length);
+  for (let ch = 0; ch < channels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < length; i++) out[i] += data[start + i];
+  }
+  for (let i = 0; i < length; i++) out[i] /= channels;
+  return out;
+}
+
+async function streamBuffer(m, buffer) {
+  const step = Math.max(1, Math.round(buffer.sampleRate * FILE_CHUNK_SECONDS));
+  for (let pos = 0; pos < buffer.length; pos += step) {
+    if (meeting !== m || m.cancelled || m.socket.readyState !== WebSocket.OPEN) return;
+    while ((m.socket.bufferedAmount || 0) > MAX_BUFFERED) {
+      await new Promise(r => setTimeout(r, 20));
+      if (meeting !== m || m.cancelled || m.socket.readyState !== WebSocket.OPEN) return;
+    }
+    const slice = monoSlice(buffer, pos, Math.min(pos + step, buffer.length));
+    m.socket.send(toPcm(slice, buffer.sampleRate).buffer);
+    // Yield between chunks so Cancel clicks and incoming segments stay responsive on long files.
+    await new Promise(r => setTimeout(r, 0));
+  }
+  if (meeting !== m || m.cancelled || m.socket.readyState !== WebSocket.OPEN) return;
+  m.stopping = true;
+  m.socket.send(JSON.stringify({type: 'stop'}));
+  meetingUi();
+}
+
+async function uploadFile(file) {
+  if (meeting) return;
+  const m = meeting = {
+    file: file.name, socket: null, at: 0, duration: 0, progress: 0, gotSpeech: false,
+    decoding: true, cancelled: false, item: null, shown: null, live: null, stopping: false,
+  };
+  $('level').style.width = '0';
+  meetingUi();
+  let buffer;
+  try {
+    buffer = await decodeAudio(await file.arrayBuffer());
+  } catch (err) {
+    if (meeting === m) endMeeting(`Could not decode ${file.name}: ${err.message}`);
+    return;
+  }
+  if (meeting !== m || m.cancelled) return;
+  if (!buffer.length || !buffer.numberOfChannels) {
+    endMeeting(`No audio found in ${file.name}.`);
+    return;
+  }
+  m.decoding = false;
+  m.duration = buffer.duration;
+  const socket = m.socket = new WebSocket(streamUrl({previews: '0'}));
+  socket.onopen = () => { streamBuffer(m, buffer); };
+  socket.onmessage = e => onMeetingEvent(m, JSON.parse(e.data));
+  socket.onclose = e => {
+    if (meeting !== m) return;
+    entry(`Meeting connection closed${e.reason ? `: ${e.reason}` : ''}; transcription stopped.`, clock(Date.now()), 'error');
+    endMeeting();
+  };
+  keepAwake();
+  meetingUi();
+}
+
+function cancelUpload() {
+  if (!meeting?.file) return;
+  meeting.cancelled = true;
+  endMeeting('Cancelled');
 }
 
 // Frames are sent about every 0.1 s as 16 kHz 16-bit PCM; they wait here until the socket opens.
@@ -219,13 +337,11 @@ function sendFrames() {
   let offset = 0;
   for (const f of meeting.frames) { samples.set(f, offset); offset += f.length; }
   meeting.frames = []; meeting.length = 0;
-  const down = downsample(samples, ctx.sampleRate), pcm = new Int16Array(down.length);
-  down.forEach((s, i) => { pcm[i] = Math.max(-1, Math.min(1, s)) * 0x7fff; });
-  meeting.socket.send(pcm.buffer);
+  meeting.socket.send(toPcm(samples, ctx.sampleRate).buffer);
 }
 
 function stopMeeting() {
-  if (!meeting || meeting.stopping) return;
+  if (!meeting || meeting.file || meeting.stopping) return;
   meeting.stopping = true;
   if (meeting.socket.readyState === WebSocket.OPEN) flushStop(meeting);
   meetingUi();
@@ -240,17 +356,24 @@ function clearLive(m) {
   if (m.live) { m.live.div.remove(); m.live = null; }
 }
 
-function endMeeting() {
+function endMeeting(finalStatus = '') {
   const m = meeting;
   meeting = null;
   clearLive(m);
-  if (m.socket.readyState === WebSocket.OPEN) m.socket.close();
+  if (m.socket && (m.socket.readyState === 0 || m.socket.readyState === WebSocket.OPEN)) m.socket.close();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   meetingUi();
+  if (finalStatus) status(finalStatus);
 }
 
 function onMeetingEvent(m, event) {
-  if (event.type === 'done') { if (meeting === m) endMeeting(); return; }
+  if (event.type === 'done') {
+    if (meeting === m) {
+      const msg = m.file ? (m.gotSpeech ? `Finished ${m.file}` : `Finished ${m.file} (no speech detected)`) : '';
+      endMeeting(msg);
+    }
+    return;
+  }
   if (event.type === 'error') { entry(`Transcription failed: ${event.message}`, clock(Date.now()), 'error'); return; }
   if (event.type === 'partial') {
     // The piece still being spoken, previewed in grey at the bottom until its segment arrives.
@@ -261,21 +384,27 @@ function onMeetingEvent(m, event) {
   }
   if (event.type !== 'segment') return;
   clearLive(m);
+  m.gotSpeech = true;
   const start = m.at + event.start * 1000, end = m.at + event.end * 1000;
   const label = event.overlap ? 'Overlapping speech' : event.speaker ? `Speaker ${event.speaker}` :
     event.speaker === null ? 'Unknown speaker' : '';
   if (event.paragraph || !m.item || label !== m.label) {
     m.label = label;
-    m.item = {at: start, text: label ? label + ': ' : '', meta: '', segments: []};
+    m.item = {at: start, offset: !!m.file, text: label ? label + ': ' : '', meta: '', segments: []};
     transcript.push(m.item);
     m.shown = entry('', '');
   }
   m.item.text += (m.item.segments.length ? ' ' : '') + event.text;
   m.item.segments.push({start, end, text: label ? label + ': ' + event.text : event.text});
-  m.item.meta = `${clock(m.item.at)}–${clock(end)} · ${event.language || '?'} · ${event.seconds}s for the last piece`;
+  m.item.meta = `${formatTime(m.item.at, m.file)}–${formatTime(end, m.file)} · ${event.language || '?'} · ${event.seconds}s for the last piece`;
   m.shown.text.textContent = m.item.text;
   m.shown.meta.textContent = m.item.meta;
   m.shown.div.scrollIntoView({block: 'end'});
+  if (m.file && m.duration > 0) {
+    m.progress = Math.max(m.progress, event.end);
+    $('level').style.width = `${Math.min(100, m.progress / m.duration * 100)}%`;
+    idleStatus();
+  }
   save();
 }
 
@@ -283,10 +412,10 @@ function onMeetingEvent(m, event) {
 function segments(e) { return e.segments || [{start: e.at, end: e.at, text: e.text}]; }
 
 function transcriptText() { return transcript.map(e => e.text).join('\n') + (transcript.length ? '\n' : ''); }
-function timestampedText() { return transcript.map(e => `[${clock(e.at)}] ${e.text}\n`).join(''); }
+function timestampedText() { return transcript.map(e => `[${formatTime(e.at, e.offset)}] ${e.text}\n`).join(''); }
 
 function vtt() {
-  const origin = transcript.length ? segments(transcript[0])[0].start : 0;
+  const origin = transcript.length && !transcript[0].offset ? segments(transcript[0])[0].start : 0;
   const time = ms => {
     const t = Math.max(0, Math.round(ms - origin)), pad = (n, w = 2) => String(n).padStart(w, '0');
     return `${pad(Math.floor(t / 3600000))}:${pad(Math.floor(t / 60000) % 60)}:${pad(Math.floor(t / 1000) % 60)}.${pad(t % 1000, 3)}`;
@@ -317,7 +446,17 @@ $('new-note').onclick = () => {
   status('New note');
 };
 
-$('meeting').onclick = () => (meeting ? stopMeeting() : startMeeting());
+$('meeting').onclick = () => (meeting ? (meeting.file ? cancelUpload() : stopMeeting()) : startMeeting());
+$('upload').onclick = () => {
+  if (meeting) return;
+  $('file').value = '';
+  $('file').click();
+};
+$('file').onchange = () => {
+  const file = $('file').files?.[0];
+  $('file').value = '';
+  if (file) uploadFile(file);
+};
 for (const e of transcript) entry(e.text, e.meta);
 </script>
 </body>

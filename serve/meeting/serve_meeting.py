@@ -239,12 +239,13 @@ class Meeting:
 
     @api.websocket("/api/stream")
     async def stream(self, websocket: WebSocket):
-        """Live transcription of one long recording.
+        """Live transcription of one long recording or uploaded audio stream.
 
         In: 16 kHz mono 16-bit LE PCM as binary messages, then `{"type": "stop"}`. Out: a `segment` (start, end,
         text, language, paragraph, seconds) per piece with text, `error` for a failed piece, then `done`. Each piece
         is prompted with the text before it and keeps the first piece's language. A `partial` (start, text) previews
         the running piece about every PARTIAL_SECONDS while no final piece is queued; its `segment` replaces it.
+        Pass `previews=0` to skip previews.
         """
         await websocket.accept()
         value = websocket.query_params.get("language", "").strip().lower()
@@ -253,6 +254,7 @@ class Meeting:
             await websocket.send_json({"type": "error", "message": f"Unknown language: {language}"})
             await websocket.close(1008)
             return
+        previews = websocket.query_params.get("previews", "1") != "0"
         segmenter, pieces = Segmenter(await asyncio.to_thread(self.detector)), asyncio.Queue[dict | None](maxsize=8)
         state = {"language": language, "context": ""}
         counts = {"pieces": 0, "segments": 0, "partials": 0}
@@ -319,18 +321,18 @@ class Meeting:
                 if message.get("bytes") is not None:
                     data = message["bytes"]
                     samples = np.frombuffer(data[: len(data) // 2 * 2], dtype="<i2").astype(np.float32) / 32768
-                    for piece in segmenter.feed(samples):
+                    for piece in await asyncio.to_thread(segmenter.feed, samples):
                         await pieces.put(piece)
                     received = segmenter.start + len(segmenter.audio)
                     idle = (partial is None or partial.done()) and pieces.empty()
-                    if idle and received - previewed >= PARTIAL_SECONDS * SAMPLE_RATE:
+                    if previews and idle and received - previewed >= PARTIAL_SECONDS * SAMPLE_RATE:
                         previewed = received
                         if (current := segmenter.current()) is not None:
                             partial = asyncio.create_task(preview(current))
                 elif control(message.get("text") or "") == "stop":
                     if partial is not None:
                         partial.cancel()
-                    for piece in segmenter.flush():
+                    for piece in await asyncio.to_thread(segmenter.flush):
                         await pieces.put(piece)
                     await pieces.put(None)
                     await worker
