@@ -51,7 +51,10 @@
 const $ = id => document.getElementById(id);
 const TARGET_RATE = 16000;
 let ctx, mic, recorder, frames = [], recording = false;
-let history = [], controller = null, sources = [], nextTime = 0, turn = null;
+// The conversation as the LLM got it, and the summary that replaced its earlier messages; `conversation` counts
+// New conversation clicks, so a compaction that returns after one is dropped.
+let history = [], summary = '', compacting = false, conversation = 0;
+let controller = null, sources = [], nextTime = 0, turn = null;
 // Hands-free VAD, in seconds: speech is `onset` above a multiple of the noise floor (higher while the bot speaks,
 // so echo doesn't interrupt) and ends after `hangover` of quiet.
 const VAD = {preroll: 0.3, onset: 0.15, onsetPlaying: 0.35, ratio: 3, ratioPlaying: 6, keepRatio: 2,
@@ -221,7 +224,25 @@ function finishTurn(interrupted) {
   if (turn.user) history.push({role: 'user', content: turn.user});
   if (turn.reply) history.push({role: 'assistant', content: turn.reply + (interrupted ? ' …' : '')});
   if (interrupted && turn.bot) turn.bot.meta.textContent += ' (interrupted)';
+  // A turn sent before the last compaction counted the messages it folded.
+  if (turn.compact && turn.summary === summary) compact();
   turn = null;
+}
+
+// Folds the history into the summary in the background; messages added meanwhile stay, after the ones it keeps.
+async function compact() {
+  if (compacting) return;
+  compacting = true;
+  const sent = history.length, current = conversation;
+  try {
+    const res = await fetch('api/compact', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({history, summary, system_prompt: $('prompt').value})});
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+    if (current === conversation) { summary = body.summary; history = history.slice(sent - body.keep); }
+  } catch (err) {
+    if (current === conversation) status(`Compaction failed: ${err.message}`);
+  } finally { compacting = false; }
 }
 
 // Raw PCM, not a WAV per piece: decoding pieces separately resamples each and clicks at the joins.
@@ -254,7 +275,7 @@ function opusPlayer(current) {
 async function send(payload, userText) {
   const codec = await audioCodec();
   interrupt();
-  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false, codec, bytes: 0};
+  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false, codec, bytes: 0, summary};
   const current = turn;
   if (codec === 'opus') current.opus = opusPlayer(current);
   controller = new AbortController();
@@ -264,7 +285,7 @@ async function send(payload, userText) {
   let playing = Promise.resolve();
   try {
     const res = await fetch('api/chat', {method: 'POST', signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({...payload, history, voice: $('voice').value, system_prompt: $('prompt').value, codec})});
+      body: JSON.stringify({...payload, history, summary, voice: $('voice').value, system_prompt: $('prompt').value, codec})});
     if (!res.ok) throw new Error((await res.json()).error);
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let pending = '';
@@ -281,6 +302,8 @@ async function send(payload, userText) {
           current.user = event.text;
           current.userBubble = bubble('user', event.text || '(nothing heard)');
           current.userBubble.meta.textContent = `STT ${event.seconds}s · ${event.language || '?'}`;
+        } else if (event.type === 'user') {
+          current.user = event.content;
         } else if (event.type === 'text') {
           if (!current.bot) current.bot = bubble('assistant', '');
           current.reply += event.delta;
@@ -301,8 +324,10 @@ async function send(payload, userText) {
           $('log').append(div);
         } else if (event.type === 'done') {
           const t = event.timings;
-          if (current.bot) current.bot.meta.textContent = `first token ${t.llm_first_token ?? '-'}s · first audio ${t.first_audio ?? '-'}s · LLM done ${t.llm_done ?? '-'}s · ${current.codec} ${Math.round(current.bytes / 1024)} kB`;
+          const u = event.usage, tokens = u ? ` · prompt ${u.prompt_tokens} tokens, ${u.cached_tokens ?? '?'} cached` : '';
+          if (current.bot) current.bot.meta.textContent = `first token ${t.llm_first_token ?? '-'}s · first audio ${t.first_audio ?? '-'}s · LLM done ${t.llm_done ?? '-'}s · ${current.codec} ${Math.round(current.bytes / 1024)} kB${tokens}`;
           current.reply = event.reply || current.reply;
+          current.compact = event.compact;
         }
       }
     }
@@ -366,7 +391,7 @@ $('typed').onsubmit = async e => {
   send({text}, text);
 };
 $('handsfree').onclick = toggleHandsFree;
-$('clear').onclick = () => { interrupt(); history = []; $('log').replaceChildren(); idleStatus(); };
+$('clear').onclick = () => { interrupt(); history = []; summary = ''; conversation++; $('log').replaceChildren(); idleStatus(); };
 loadVoices();
 </script>
 </body>

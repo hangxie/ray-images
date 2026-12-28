@@ -5,6 +5,7 @@ import base64
 import gc
 import http.client
 import io
+import itertools
 import json
 import logging
 import socket
@@ -33,6 +34,8 @@ class Backends:
         self.llm_status = 200
         self.reply = ["Hello there. ", "How are ", "you today?"]
         self.llm_end = "done"  # after the reply: "done" ([DONE]), "error" (an SSE error event), "eof"
+        self.usage: dict[str, Any] | None = None  # sent in a last chunk when the request asks for it
+        self.summary: Any = "They said hello."  # the content of a non-streamed reply
         self.tts_busy = 0  # answer this many TTS requests with 503 first
         self.tts_plain = False  # answer with a whole clip instead of an event stream
         self.tts_error = None  # after the first piece, end the stream with this error
@@ -106,10 +109,16 @@ class Backends:
                     backends.requests.append(("llm", payload))
                     if backends.llm_status != 200:
                         return self.send(backends.llm_status, {"error": {"message": "bad model"}})
+                    if not payload["stream"]:
+                        message = {"role": "assistant", "content": backends.summary}
+                        return self.send(200, {"choices": [{"message": message}], "usage": backends.usage})
                     self.start_stream("text/event-stream")
                     for delta in backends.reply:
                         event = {"choices": [{"delta": {"content": delta}}]}
                         self.chunk(b"data: " + json.dumps(event).encode() + b"\n\n")
+                    if backends.usage is not None and payload.get("stream_options", {}).get("include_usage"):
+                        last = {"choices": [], "usage": backends.usage}
+                        self.chunk(b"data: " + json.dumps(last).encode() + b"\n\n")
                     if backends.llm_end == "error":
                         self.chunk(b'data: {"error": {"message": "context overflow", "code": 500}}\n\n')
                     elif backends.llm_end == "done":
@@ -162,6 +171,7 @@ def make_replica(backends, **overrides):
         "llm_url": f"{backends.url}/llm",
         "llm_model": "tiny-llm",
         "llm_max_tokens": 64,
+        "context_tokens": 16384,
         "tts_url": f"{backends.url}/tts",
         "voice": "bob",
         "system_prompt": "Be brief.",
@@ -238,19 +248,29 @@ def test_reply_language(text, detected, language):
     assert serve_chat.reply_language("Hi") is None
 
 
-def test_system_prompt_names_the_reply_language():
-    assert serve_chat.system_prompt("P", "chinese").endswith("is in Chinese; reply in Chinese.")
-    assert "whatever language earlier turns used" in serve_chat.system_prompt("P", None)
+def test_the_reply_language_ends_the_user_message():
+    assert serve_chat.user_message("你好", "chinese") == "你好\n\n(Reply in Chinese.)"
+    assert serve_chat.user_message("Hi", None) == "Hi"
+    assert serve_chat.system_message("P", "") == f"P\n{serve_chat.LANGUAGE_RULE}"
+    assert serve_chat.system_message("P", "S").endswith(f"\n\n{serve_chat.SUMMARY_HEADING}\nS")
 
 
-def test_history_keeps_valid_recent_turns():
+def test_history_keeps_every_valid_turn():
     messages: list[Any] = [{"role": "user", "content": f"m{i}"} for i in range(25)]
     messages += [{"role": "system", "content": "x"}, {"role": "assistant", "content": ""}, "junk"]
     past = serve_chat.history(messages)
-    assert len(past) == serve_chat.HISTORY_MESSAGES
-    assert past[-1] == {"role": "user", "content": "m24"}
+    assert past == [{"role": "user", "content": f"m{i}"} for i in range(25)]
     with pytest.raises(ValueError):
         serve_chat.history("nope")
+
+
+@pytest.mark.parametrize(
+    ("roles", "keep"),
+    [("uauaua", 4), ("ua", 2), ("uauaa", 3), ("uaaaaa", 0), ("", 0)],
+)
+def test_compaction_keeps_the_latest_messages_from_a_user_one(roles, keep):
+    past = [{"role": {"u": "user", "a": "assistant"}[r], "content": "x"} for r in roles]
+    assert serve_chat.kept(past) == keep
 
 
 def test_settings(monkeypatch):
@@ -259,6 +279,7 @@ def test_settings(monkeypatch):
         "CHAT_LLM_URL": "http://llm/v1",
         "CHAT_LLM_MODEL": "big",
         "CHAT_LLM_MAX_TOKENS": "100",
+        "CHAT_CONTEXT_TOKENS": "8192",
         "CHAT_TTS_URL": "http://tts/v1/",
         "CHAT_VOICE": "alice",
         "CHAT_SYSTEM_PROMPT": "Talk.",
@@ -270,6 +291,7 @@ def test_settings(monkeypatch):
         "llm_url": "http://llm/v1",
         "llm_model": "big",
         "llm_max_tokens": 100,
+        "context_tokens": 8192,
         "tts_url": "http://tts/v1",
         "voice": "alice",
         "system_prompt": "Talk.",
@@ -349,11 +371,14 @@ def test_text_turn(client, backends):
     done = events[-1]
     assert done["type"] == "done" and done["reply"] == "Hello there. How are you today?"
     assert {"llm_first_token", "llm_done", "first_audio"} <= done["timings"].keys()
+    assert done["usage"] is None and done["compact"] is False
+    assert events[0] == {"type": "user", "content": "Hi"}  # typed Latin text names no language
 
     (llm,) = backends.sent("llm")
     assert llm["model"] == "tiny-llm" and llm["max_tokens"] == 64 and llm["stream"] is True
+    assert llm["stream_options"] == {"include_usage": True}
     assert llm["chat_template_kwargs"] == {"enable_thinking": False}
-    assert llm["messages"][0]["content"].startswith("Be brief.\nReply in the language of the user's latest message")
+    assert llm["messages"][0] == {"role": "system", "content": serve_chat.system_message("Be brief.", "")}
     assert llm["messages"][1:] == [{"role": "assistant", "content": "Earlier."}, {"role": "user", "content": "Hi"}]
     assert backends.sent("tts") == [
         {
@@ -405,21 +430,110 @@ def test_voice_and_language_follow_the_request(client, backends):
     backends.reply = ["你好。"]
     chat(client, text="你好吗", voice="alice", system_prompt="Ask questions.")
     (llm,) = backends.sent("llm")
-    assert llm["messages"][0]["content"] == serve_chat.system_prompt("Ask questions.", "chinese")
+    assert llm["messages"][0]["content"] == serve_chat.system_message("Ask questions.", "")
+    assert llm["messages"][-1]["content"] == "你好吗\n\n(Reply in Chinese.)"
     assert [(t["voice"], t["language"]) for t in backends.sent("tts")] == [("alice", "chinese")]
 
 
 def test_audio_turn(client, backends):
     events = chat(client, audio=WAV, system_prompt="   ")
     assert events[0] == {"type": "transcript", "text": "Hello.", "language": "english", "seconds": events[0]["seconds"]}
+    assert events[1] == {"type": "user", "content": "Hello.\n\n(Reply in English.)"}
     assert events[-1]["type"] == "done" and "stt" in events[-1]["timings"]
     (stt,) = backends.sent("stt")
     assert b'name="response_format"\r\n\r\nverbose_json' in stt
     assert base64.b64decode(WAV) in stt
     (llm,) = backends.sent("llm")
-    assert llm["messages"][-1] == {"role": "user", "content": "Hello."}
-    assert llm["messages"][0]["content"] == serve_chat.system_prompt("Be brief.", "english")
+    assert llm["messages"][-1] == {"role": "user", "content": "Hello.\n\n(Reply in English.)"}
+    assert llm["messages"][0]["content"] == serve_chat.system_message("Be brief.", "")
     assert {t["language"] for t in backends.sent("tts")} == {"english"}
+
+
+def test_turns_extend_the_previous_prompt(client, backends):
+    """Kept as the page keeps them, each turn's prompt starts with the last one's, whatever the language."""
+    past: list[dict[str, str]] = []
+    for transcript in [{"text": "Hello.", "language": "en"}, None, {"text": "你好", "language": "zh"}, None]:
+        if transcript:
+            backends.transcript = transcript
+        events = chat(client, history=past, summary="They met.", **({"audio": WAV} if transcript else {"text": "Hi"}))
+        (user,) = [e["content"] for e in events if e["type"] == "user"]
+        past += [{"role": "user", "content": user}, {"role": "assistant", "content": events[-1]["reply"]}]
+    prompts = [llm["messages"] for llm in backends.sent("llm")]
+    for previous, prompt in itertools.pairwise(prompts):
+        assert prompt[: len(previous)] == previous
+        assert len(prompt) == len(previous) + 2
+    assert "They met." in prompts[0][0]["content"]
+
+
+def test_done_reports_usage_and_asks_for_compaction(backends):
+    backends.usage = {"prompt_tokens": 50, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 40}}
+    for context_tokens, compact in [(58, True), (59, False)]:
+        client = serve_client(serve_chat, make_replica(backends, context_tokens=context_tokens))
+        try:
+            done = chat(client, text="Hi")[-1]
+        finally:
+            serve_chat.api.dependency_overrides.clear()
+        assert done["usage"] == {"prompt_tokens": 50, "completion_tokens": 8, "cached_tokens": 40}
+        assert done["compact"] is compact
+
+
+def test_compaction_without_usage_estimates_from_bytes(client, replica, backends):
+    events = chat(client, text="Hi")
+    (llm,) = backends.sent("llm")
+    size = sum(len(m["content"].encode()) for m in llm["messages"]) + len(events[-1]["reply"].encode())
+    assert serve_chat.context_size(llm["messages"], events[-1]["reply"], None) == size // serve_chat.BYTES_PER_TOKEN
+    replica.config["context_tokens"] = size // serve_chat.BYTES_PER_TOKEN
+    assert chat(client, text="Hi")[-1]["compact"] is True
+
+
+HISTORY = [
+    {"role": role, "content": f"{role} {i}"} for i in range(3) for role in ("user", "assistant")
+]  # three exchanges
+
+
+def test_compact_folds_all_but_the_latest_exchanges(client, backends):
+    response = client.post("/api/compact", json={"history": HISTORY, "summary": "Old.", "system_prompt": "Talk."})
+    assert response.status_code == 200
+    assert response.json() == {"summary": "They said hello.", "keep": 4}
+    (llm,) = backends.sent("llm")
+    # The conversation as its turns sent it, then the request, so the LLM's cache serves all but the request.
+    assert llm["messages"] == [
+        {"role": "system", "content": serve_chat.system_message("Talk.", "Old.")},
+        *HISTORY,
+        {"role": "user", "content": serve_chat.SUMMARY_REQUEST},
+    ]
+    assert llm["stream"] is False and "stream_options" not in llm
+    assert llm["max_tokens"] == serve_chat.SUMMARY_MAX_TOKENS
+    assert llm["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_compact_with_nothing_to_fold(client, backends):
+    response = client.post("/api/compact", json={"history": HISTORY[:4], "summary": "Old."})
+    assert response.json() == {"summary": "Old.", "keep": 4}
+    assert backends.sent("llm") == []
+
+
+@pytest.mark.parametrize(("status", "summary"), [(500, "x"), (200, ""), (200, None)])
+def test_compact_failure_is_502(client, backends, status, summary):
+    backends.llm_status, backends.summary = status, summary
+    response = client.post("/api/compact", json={"history": HISTORY})
+    assert response.status_code == 502
+    assert response.json()["error"].startswith("Compaction failed: ")
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"[", "Expecting value"),
+        (b'{"history": "x"}', "history must be a list"),
+        (b'{"summary": 3}', "summary must be a string"),
+        (b'{"system_prompt": 3}', "system_prompt must be a string"),
+    ],
+)
+def test_invalid_compact_requests(client, body, message):
+    response = client.post("/api/compact", content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert message in response.json()["error"]
 
 
 def test_empty_transcript_ends_the_turn(client, backends):
@@ -438,8 +552,8 @@ def test_stt_error(client, backends):
 def test_llm_error_still_finishes(client, backends):
     backends.llm_status = 400
     events = chat(client, text="Hi")
-    assert types(events) == ["error", "done"]
-    assert events[0] == {"type": "error", "stage": "llm", "message": "LLM returned 400: bad model"}
+    assert types(events) == ["user", "error", "done"]
+    assert events[1] == {"type": "error", "stage": "llm", "message": "LLM returned 400: bad model"}
     assert len(backends.sent("llm")) == 1  # 4xx is not retried
     assert backends.sent("tts") == []
 
@@ -477,6 +591,7 @@ def test_tts_without_an_event_stream_is_an_error(client, backends):
         (b'{"audio": "not base64!"}', "base64"),
         (b'{"text": "Hi", "history": "x"}', "history must be a list"),
         (b'{"text": "Hi", "system_prompt": 3}', "system_prompt must be a string"),
+        (b'{"text": "Hi", "summary": ["x"]}', "summary must be a string"),
         (b'{"text": "Hi", "voice": 3}', "Select a voice"),
         (b'{"text": "Hi", "codec": "wav"}', "codec must be one of: pcm, opus"),
         (b'["Hi"]', "attribute"),
