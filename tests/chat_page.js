@@ -1,5 +1,5 @@
 // Runs chat.html's script against fake browser APIs (DOM, Web Audio, WebCodecs, fetch): typed turns played as Opus
-// and as PCM, the codec choice, and an interrupted Opus turn.
+// and as PCM, the codec choice, an interrupted Opus turn, and the history with its compaction.
 // Usage: node chat_page.js <script.js> <turns.json>; exits 1 on a failed check.
 const fs = require('fs');
 const vm = require('vm');
@@ -25,7 +25,8 @@ function load(opus) {
     get firstChild() { return this.children[0]; },
   };
   let made = 0;
-  const page = {elements, requests: [], decoders: [], sources: [], copies: [], chat: null, hang: false};
+  const page = {elements, requests: [], decoders: [], sources: [], copies: [], chat: null, hang: false,
+    compactions: [], compacted: {summary: 'They met.', keep: 2}};
   const AudioDecoder = class {
     static async isConfigSupported(config) { return {supported: opus === 'supported', config}; }
     constructor({output, error}) { Object.assign(this, {output, error, state: 'unconfigured', chunks: []}); page.decoders.push(this); }
@@ -70,6 +71,10 @@ function load(opus) {
     EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
     fetch: async (url, init) => {
       if (url === 'api/voices') return {ok: true, json: async () => ({voices: ['alice', 'bob'], default: 'bob'})};
+      if (url === 'api/compact') {
+        page.compactions.push(JSON.parse(init.body));
+        return {ok: true, json: async () => page.compacted};
+      }
       page.requests.push(JSON.parse(init.body));
       const chunks = page.chat.map(event => new TextEncoder().encode(JSON.stringify(event) + '\n'));
       const hang = page.hang;
@@ -149,6 +154,30 @@ function load(opus) {
   await settle();
   check(live.state === 'closed' && page.sources.every(s => s.stopped), 'an interrupt closes its decoder and stops playback');
   check(!/error/i.test(page.elements.status.textContent), 'without an error');
+
+  // The history is kept as the LLM got it, and a full conversation is folded into a summary.
+  const talk = load('supported');
+  await settle();
+  const sent = 'Hi\n\n(Reply in English.)';
+  const reply = (text, done = {}) => [{type: 'user', content: sent}, {type: 'text', delta: text},
+    {type: 'done', reply: text, timings: {}, ...done}];
+  await talk.say(reply('One.', {usage: {prompt_tokens: 30, completion_tokens: 2, cached_tokens: 24}, compact: false}));
+  const caption = talk.elements.log.children.at(-1).children[1].textContent;
+  check(caption.endsWith(' · prompt 30 tokens, 24 cached'), `the reply shows its prompt's cached tokens (${caption})`);
+  check(talk.requests[0].summary === '' && talk.requests[0].history.length === 0, 'the first turn has no history');
+  await talk.say(reply('Two.', {compact: true}));
+  check(JSON.stringify(talk.requests[1].history) === JSON.stringify([{role: 'user', content: sent}, {role: 'assistant', content: 'One.'}]),
+    'the next turn sends the user message as the LLM got it');
+  const [asked] = talk.compactions;
+  check(talk.compactions.length === 1 && asked.summary === '' && asked.history.length === 4 && asked.history[3].content === 'Two.',
+    'a turn the server says is full asks to compact the history, that turn included');
+  await talk.say(reply('Three.'));
+  check(talk.requests[2].summary === 'They met.' && JSON.stringify(talk.requests[2].history) === JSON.stringify(asked.history.slice(-2)),
+    'later turns send the summary and the messages it kept');
+  check(talk.compactions.length === 1 && !/failed/i.test(talk.elements.status.textContent), 'and compact only when asked');
+  talk.elements.clear.onclick();
+  await talk.say(reply('Four.'));
+  check(talk.requests[3].summary === '' && talk.requests[3].history.length === 0, 'a new conversation drops the summary');
 
   for (const opus of ['unsupported', 'absent']) {
     const other = load(opus);
