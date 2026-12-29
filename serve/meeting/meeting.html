@@ -16,6 +16,7 @@
   .entry.pending { color: #64748b; font-style: italic; }
   .meta { font-size: .75rem; color: #64748b; margin-top: .25rem; font-style: normal; }
   .error { color: #b91c1c; font-size: .85rem; }
+  footer { position: sticky; bottom: 0; background: white; padding: .25rem 0 .5rem; border-top: 1px solid #e2e8f0; }
   #meeting { width: 100%; padding: 1.2rem; font-size: 1.1rem; border-radius: .8rem; border: none; background: #2563eb; color: white; }
   #meeting.on { background: #dc2626; }
   #meeting:disabled { opacity: .7; }
@@ -43,6 +44,7 @@
   <datalist id="languages"></datalist>
 </header>
 <div id="log"></div>
+<footer>
 <button id="meeting" type="button">Start meeting</button>
 <div id="meter"><div id="level"></div></div>
 <div class="actions">
@@ -54,6 +56,7 @@
   <button id="new-note" type="button">New note</button>
 </div>
 <div id="status"></div>
+</footer>
 <script>
 const $ = id => document.getElementById(id);
 const TARGET_RATE = 16000;
@@ -89,6 +92,14 @@ function idleStatus() {
 }
 function save() { localStorage.setItem('transcript', JSON.stringify(transcript)); }
 
+// Keeps the newest line just above the controls, unless the reader has scrolled up.
+function follow(change) {
+  const page = document.scrollingElement;
+  const atEnd = page.scrollHeight - page.scrollTop - page.clientHeight < 40;
+  change();
+  if (atEnd) window.scrollTo(0, page.scrollHeight);
+}
+
 function entry(text, meta, className = 'entry') {
   const div = document.createElement('div');
   div.className = className;
@@ -97,8 +108,7 @@ function entry(text, meta, className = 'entry') {
   small.className = 'meta';
   small.textContent = meta;
   div.append(small);
-  $('log').append(div);
-  div.scrollIntoView({block: 'end'});
+  follow(() => $('log').append(div));
   return {div, text: div.firstChild, meta: small};
 }
 
@@ -378,8 +388,7 @@ function onMeetingEvent(m, event) {
   if (event.type === 'partial') {
     // The piece still being spoken, previewed in grey at the bottom until its segment arrives.
     m.live ??= entry('', 'still listening…', 'entry pending');
-    m.live.text.textContent = event.text;
-    m.live.div.scrollIntoView({block: 'end'});
+    follow(() => { m.live.text.textContent = event.text; });
     return;
   }
   if (event.type !== 'segment') return;
@@ -397,9 +406,10 @@ function onMeetingEvent(m, event) {
   m.item.text += (m.item.segments.length ? ' ' : '') + event.text;
   m.item.segments.push({start, end, text: label ? label + ': ' + event.text : event.text});
   m.item.meta = `${formatTime(m.item.at, m.file)}–${formatTime(end, m.file)} · ${event.language || '?'} · ${event.seconds}s for the last piece`;
-  m.shown.text.textContent = m.item.text;
-  m.shown.meta.textContent = m.item.meta;
-  m.shown.div.scrollIntoView({block: 'end'});
+  follow(() => {
+    m.shown.text.textContent = m.item.text;
+    m.shown.meta.textContent = m.item.meta;
+  });
   if (m.file && m.duration > 0) {
     m.progress = Math.max(m.progress, event.end);
     $('level').style.width = `${Math.min(100, m.progress / m.duration * 100)}%`;

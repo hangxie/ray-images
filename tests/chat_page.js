@@ -1,6 +1,6 @@
 // Runs chat.html's script against fake browser APIs (DOM, Web Audio, WebCodecs, MediaRecorder, fetch): typed turns
 // played as Opus and as PCM, the codec choice, an interrupted Opus turn, the history with its compaction, and
-// recorded turns, push-to-talk and hands-free.
+// recorded turns, push-to-talk and hands-free, and scrolling.
 // Usage: node chat_page.js <script.js> <turns.json>; exits 1 on a failed check.
 const fs = require('fs');
 const vm = require('vm');
@@ -29,7 +29,8 @@ function load(opus, recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codec
   };
   let made = 0;
   const page = {elements, requests: [], decoders: [], sources: [], copies: [], chat: null, hang: false,
-    compactions: [], compacted: {summary: 'They met.', keep: 2}, recorders: [], recording: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 7])};
+    compactions: [], compacted: {summary: 'They met.', keep: 2}, recorders: [], recording: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 7]),
+    scroll: {scrollHeight: 2000, clientHeight: 600, scrollTop: 1400}, scrolls: []};
   const node = fields => ({...fields, connected: [], connect(to) { this.connected.push(to); return to; }});
   const AudioDecoder = class {
     static async isConfigSupported(config) { return {supported: opus === 'supported', config}; }
@@ -52,8 +53,9 @@ function load(opus, recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codec
     console, setTimeout, atob, btoa, TextDecoder, AbortController, Blob, performance,
     document: {
       getElementById: element, createElement: () => element(`_${made++}`), createTextNode: text => ({textContent: text}),
-      addEventListener() {}, activeElement: null, visibilityState: 'visible',
+      addEventListener() {}, activeElement: null, visibilityState: 'visible', scrollingElement: page.scroll,
     },
+    window: {scrollTo(x, y) { page.scrolls.push(y); page.scroll.scrollTop = Math.min(y, page.scroll.scrollHeight - page.scroll.clientHeight); }},
     localStorage: {items: {}, getItem(k) { return this.items[k] ?? null; }, setItem(k, v) { this.items[k] = v; }},
     navigator: {mediaDevices: {getUserMedia: async constraints => (page.microphone = {constraints})}},
     Option: class { constructor(text, value, _, selected) { Object.assign(this, {text, value, selected}); } },
@@ -93,11 +95,16 @@ function load(opus, recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codec
         return {ok: true, json: async () => page.compacted};
       }
       page.requests.push(JSON.parse(init.body));
-      const chunks = page.chat.map(event => new TextEncoder().encode(JSON.stringify(event) + '\n'));
-      const hang = page.hang;
+      const encode = event => new TextEncoder().encode(JSON.stringify(event) + '\n');
+      const chunks = page.chat.map(encode), hang = page.hang;
+      let wake = null;
+      page.push = event => { chunks.push(encode(event)); wake?.(); };  // a hanging reply goes on
       return {ok: true, body: {getReader: () => ({
         read: () => chunks.length ? Promise.resolve({value: chunks.shift(), done: false})
-          : hang ? new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(abortError())))
+          : hang ? new Promise((resolve, reject) => {
+            wake = () => { wake = null; resolve({value: chunks.shift(), done: false}); };
+            init.signal.addEventListener('abort', () => reject(abortError()));
+          })
           : Promise.resolve({done: true}),
       })}};
     },
@@ -250,6 +257,23 @@ function load(opus, recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codec
   safari.elements.talk.listeners.pointerdown({preventDefault() {}});
   await settle();
   check(safari.recorders[0].options.mimeType === 'audio/mp4', 'where Opus is not recorded, MP4 is');
+
+  // The newest line stays just above the controls, unless the reader has scrolled up.
+  const view = load('supported');
+  await settle();
+  const end = () => view.scroll.scrollTop === view.scroll.scrollHeight - view.scroll.clientHeight;
+  view.scroll.scrollTop = 0;
+  await view.say([{type: 'user', content: 'Hi'}, {type: 'text', delta: 'One.'}], {hang: true});
+  check(view.scrolls.length > 0 && end(), 'your own message scrolls to the end, even from further up');
+  const scrolled = view.scrolls.length;
+  view.push({type: 'text', delta: ' Two.'});
+  await settle();
+  check(view.scrolls.length > scrolled && end(), 'and the reply keeps the end in view as it grows');
+  view.scroll.scrollTop = 0;
+  view.push({type: 'text', delta: ' Three.'});
+  await settle();
+  check(view.scroll.scrollTop === 0 && view.elements.log.children.at(-1).children[0].textContent === 'One. Two. Three.',
+    'but leaves a reader who scrolled up where they are');
 
   for (const opus of ['unsupported', 'absent']) {
     const other = load(opus);

@@ -16,6 +16,7 @@
   .assistant { align-self: flex-start; background: #f1f5f9; }
   .meta { font-size: .75rem; color: #64748b; margin-top: .25rem; }
   .error { color: #b91c1c; font-size: .85rem; }
+  footer { position: sticky; bottom: 0; background: white; padding: .25rem 0 .5rem; border-top: 1px solid #e2e8f0; }
   #talk { width: 100%; padding: 1.2rem; font-size: 1.1rem; border-radius: .8rem; border: none; background: #2563eb; color: white; touch-action: none; user-select: none; -webkit-user-select: none; }
   #talk.recording { background: #dc2626; }
   #talk:disabled { background: #94a3b8; }
@@ -43,10 +44,12 @@
   <small id="prompt-note">Changes apply to your next message. Choose <strong>New conversation</strong> to start fresh without earlier messages.</small>
 </details>
 <div id="log"></div>
+<footer>
 <button id="talk" type="button">Start</button>
 <div id="meter"><div id="level"></div></div>
 <form id="typed"><input id="text" placeholder="Or type a message" autocomplete="off"><button>Send</button></form>
 <div id="status"></div>
+</footer>
 <script>
 const $ = id => document.getElementById(id);
 // MediaRecorder's compressed formats, Opus first; STT decodes each.
@@ -69,6 +72,14 @@ const vad = {floor: 0.005, above: 0, silence: 0, voiced: 0, length: 0, auto: fal
 function status(text) { $('status').textContent = text; }
 function idleStatus() { status(handsFree ? 'Hands-free: listening for speech' : ''); }
 
+// Keeps the newest line just above the controls, unless the reader has scrolled up; `always` for their own message.
+function follow(change, always = false) {
+  const page = document.scrollingElement;
+  const atEnd = page.scrollHeight - page.scrollTop - page.clientHeight < 40;
+  change();
+  if (always || atEnd) window.scrollTo(0, page.scrollHeight);
+}
+
 function bubble(role, text) {
   const div = document.createElement('div');
   div.className = `msg ${role}`;
@@ -76,8 +87,7 @@ function bubble(role, text) {
   const meta = document.createElement('div');
   meta.className = 'meta';
   div.append(meta);
-  $('log').append(div);
-  div.scrollIntoView({block: 'end'});
+  follow(() => $('log').append(div), role === 'user');
   return {div, text: div.firstChild, meta};
 }
 
@@ -324,7 +334,7 @@ async function send(payload, userText, recorded = null) {
         } else if (event.type === 'text') {
           if (!current.bot) current.bot = bubble('assistant', '');
           current.reply += event.delta;
-          current.bot.text.textContent = current.reply;
+          follow(() => { current.bot.text.textContent = current.reply; });
         } else if (event.type === 'audio') {
           const data = event.opus ?? event.pcm;
           current.bytes += data.length * 3 / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
@@ -338,7 +348,7 @@ async function send(payload, userText, recorded = null) {
           const div = document.createElement('div');
           div.className = 'error';
           div.textContent = `${event.stage} error: ${event.message}`;
-          $('log').append(div);
+          follow(() => $('log').append(div));
         } else if (event.type === 'done') {
           const t = event.timings;
           const u = event.usage, tokens = u ? ` · prompt ${u.prompt_tokens} tokens, ${u.cached_tokens ?? '?'} cached` : '';

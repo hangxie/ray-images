@@ -1,5 +1,5 @@
 // Runs meeting.html's script against fake browser APIs (DOM, Web Audio, WebSocket, storage): the language picker, and
-// a meeting from the first audio frame to `done`. Usage: node meeting_page.js <script.js>; exits 1 on a failed check.
+// a meeting from the first audio frame to `done`, and scrolling. Usage: node meeting_page.js <script.js>; exits 1 on a failed check.
 const fs = require('fs');
 const vm = require('vm');
 
@@ -25,7 +25,9 @@ const document = {
   createElement: tag => Object.assign(element(`_${created++}`), {tagName: tag.toUpperCase()}),
   createTextNode: text => ({textContent: text}),
   addEventListener() {},
+  scrollingElement: {scrollHeight: 2000, clientHeight: 600, scrollTop: 1400},
 };
+const scrolls = [];
 const $ = element;
 $('language').tagName = 'SELECT';
 $('language').options = ['', 'english', 'chinese', 'spanish', 'french', 'korean', 'japanese', 'other'].map(value => ({value}));
@@ -65,6 +67,7 @@ const context = {
   localStorage: {getItem: k => storage[k] ?? null, setItem: (k, v) => { storage[k] = v; }},
   navigator: {mediaDevices: {getUserMedia: async () => { if (refuse) { refuse = false; throw Object.assign(new Error('Permission denied'), {name: 'NotAllowedError'}); } return {}; }}},
   confirm: () => true,
+  window: {scrollTo(x, y) { scrolls.push(y); const page = document.scrollingElement; page.scrollTop = Math.min(y, page.scrollHeight - page.clientHeight); }},
 };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
@@ -114,8 +117,14 @@ const deliver = (socket, event) => socket.onmessage({data: JSON.stringify(event)
   const saved = JSON.parse(storage.transcript);
   check(saved.length === 2 && saved[0].text === '你好 世界' && saved[0].segments.length === 2,
     'pieces join into paragraphs');
+  const page = document.scrollingElement, atEnd = () => page.scrollTop === page.scrollHeight - page.clientHeight;
+  check(scrolls.length > 0 && atEnd(), 'new lines keep the end in view above the controls');
+  page.scrollTop = 0;
+  const scrolled = scrolls.length;
   // New note in the middle of a meeting: the transcript and the grey line go, and the meeting carries on.
   deliver(socket, {type: 'partial', start: 15, text: 'Half'});
+  check(scrolls.length === scrolled && page.scrollTop === 0, 'but leave a reader who scrolled up where they are');
+  page.scrollTop = page.scrollHeight - page.clientHeight;
   const half = $('log').children.at(-1);
   $('new-note').onclick();
   check(JSON.parse(storage.transcript).length === 0 && half.removed === true, 'New note clears the transcript');
