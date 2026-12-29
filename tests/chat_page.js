@@ -1,5 +1,6 @@
-// Runs chat.html's script against fake browser APIs (DOM, Web Audio, WebCodecs, fetch): typed turns played as Opus
-// and as PCM, the codec choice, an interrupted Opus turn, and the history with its compaction.
+// Runs chat.html's script against fake browser APIs (DOM, Web Audio, WebCodecs, MediaRecorder, fetch): typed turns
+// played as Opus and as PCM, the codec choice, an interrupted Opus turn, the history with its compaction, and
+// recorded turns, push-to-talk and hands-free.
 // Usage: node chat_page.js <script.js> <turns.json>; exits 1 on a failed check.
 const fs = require('fs');
 const vm = require('vm');
@@ -15,18 +16,21 @@ function check(ok, what) {
 const settle = async (rounds = 50) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
 const abortError = () => Object.assign(new Error('The user aborted a request.'), {name: 'AbortError'});
 
-// A page in its own context; `opus` is 'supported', 'unsupported' (isConfigSupported says no) or 'absent'.
-function load(opus) {
+// A page in its own context; `opus` is 'supported', 'unsupported' (isConfigSupported says no) or 'absent', and
+// `recordingTypes` what MediaRecorder encodes.
+function load(opus, recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']) {
   const elements = {};
   const element = id => elements[id] ??= {
     id, textContent: '', className: '', value: '', children: [], style: {},
     classList: {set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, toggle(c, on) { on ? this.add(c) : this.remove(c); }},
-    append(...c) { this.children.push(...c); }, replaceChildren() { this.children = []; }, scrollIntoView() {}, addEventListener() {},
+    append(...c) { this.children.push(...c); }, replaceChildren() { this.children = []; }, scrollIntoView() {},
+    listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; },
     get firstChild() { return this.children[0]; },
   };
   let made = 0;
   const page = {elements, requests: [], decoders: [], sources: [], copies: [], chat: null, hang: false,
-    compactions: [], compacted: {summary: 'They met.', keep: 2}};
+    compactions: [], compacted: {summary: 'They met.', keep: 2}, recorders: [], recording: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 7])};
+  const node = fields => ({...fields, connected: [], connect(to) { this.connected.push(to); return to; }});
   const AudioDecoder = class {
     static async isConfigSupported(config) { return {supported: opus === 'supported', config}; }
     constructor({output, error}) { Object.assign(this, {output, error, state: 'unconfigured', chunks: []}); page.decoders.push(this); }
@@ -45,19 +49,22 @@ function load(opus) {
     close() { this.state = 'closed'; }
   };
   const context = {
-    console, setTimeout, atob, btoa, TextDecoder, AbortController,
+    console, setTimeout, atob, btoa, TextDecoder, AbortController, Blob, performance,
     document: {
       getElementById: element, createElement: () => element(`_${made++}`), createTextNode: text => ({textContent: text}),
       addEventListener() {}, activeElement: null, visibilityState: 'visible',
     },
     localStorage: {items: {}, getItem(k) { return this.items[k] ?? null; }, setItem(k, v) { this.items[k] = v; }},
-    navigator: {},
+    navigator: {mediaDevices: {getUserMedia: async constraints => (page.microphone = {constraints})}},
     Option: class { constructor(text, value, _, selected) { Object.assign(this, {text, value, selected}); } },
     URL: {createObjectURL: () => 'blob:worklet'},
-    Blob: class {},
     AudioContext: class {
-      currentTime = 0; sampleRate = 48000;
+      currentTime = 0; sampleRate = 48000; audioWorklet = {addModule: async () => {}};
+      constructor() { page.audio = this; }
       async resume() {}
+      createMediaStreamSource(stream) { return page.mic = node({stream}); }
+      createDelay(maxDelayTime) { return page.delay = node({maxDelayTime, delayTime: {value: 0}}); }
+      createMediaStreamDestination() { return page.destination = {stream: {delayed: true}, channelCount: 2}; }
       createBuffer(channels, length, sampleRate) {
         const data = new Float32Array(length);
         return {length, sampleRate, duration: length / sampleRate, getChannelData: () => data};
@@ -69,6 +76,16 @@ function load(opus) {
       }
     },
     EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
+    AudioWorkletNode: class { constructor() { this.port = {}; page.worklet = this; } },
+    MediaRecorder: class {
+      static isTypeSupported(type) { return recordingTypes.includes(type); }
+      constructor(stream, options) { Object.assign(this, {stream, options, mimeType: options.mimeType}); page.recorders.push(this); }
+      start() { this.state = 'recording'; }
+      stop() {
+        this.state = 'inactive';
+        setTimeout(() => { this.ondataavailable({data: new Blob([page.recording])}); this.onstop(); }, 0);
+      }
+    },
     fetch: async (url, init) => {
       if (url === 'api/voices') return {ok: true, json: async () => ({voices: ['alice', 'bob'], default: 'bob'})};
       if (url === 'api/compact') {
@@ -178,6 +195,61 @@ function load(opus) {
   talk.elements.clear.onclick();
   await talk.say(reply('Four.'));
   check(talk.requests[3].summary === '' && talk.requests[3].history.length === 0, 'a new conversation drops the summary');
+
+  // A recording goes up as MediaRecorder encoded it: push-to-talk records the microphone, hands-free a delayed copy.
+  const rec = load('supported');
+  await settle();
+  const button = rec.elements.talk.listeners, press = async () => { button.pointerdown({preventDefault() {}}); await settle(); };
+  const heard = [{type: 'transcript', text: 'Hi', language: 'english', seconds: 0.4, format: 'webm'}, {type: 'done', reply: '', timings: {}}];
+  rec.chat = heard;
+  await press();  // the first press opens the microphone
+  check(rec.microphone.constraints.audio.echoCancellation && rec.mic.stream === rec.microphone, 'the first press opens the microphone');
+  check(rec.mic.connected.includes(rec.delay) && rec.delay.connected[0] === rec.destination && rec.delay.delayTime.value === 0.3
+    && rec.destination.channelCount === 1, 'which also feeds a mono copy 0.3 s behind');
+  await press();
+  const [pushed] = rec.recorders;
+  check(pushed.stream === rec.microphone && pushed.state === 'recording', 'push-to-talk records the microphone');
+  check(pushed.options.mimeType === 'audio/webm;codecs=opus' && pushed.options.audioBitsPerSecond === 32000, 'as 32 kb/s Opus in WebM');
+  rec.audio.currentTime += 1;
+  button.pointerup();
+  await settle();
+  check(pushed.state === 'inactive' && rec.requests.length === 1 && rec.requests[0].audio === Buffer.from(rec.recording).toString('base64'),
+    'release sends the recording as it was encoded');
+  const said = rec.elements.log.children.at(-1).children[1].textContent;
+  check(/^STT 0\.4s · english · sent 0 kB webm, \d+\.\d\ds after release$/.test(said), `its caption shows the upload and its format (${said})`);
+
+  await press();
+  button.pointerup();
+  await settle();
+  check(rec.requests.length === 1 && /Too short/.test(rec.elements.status.textContent), 'a recording under 0.3 s is dropped');
+
+  await press();
+  rec.audio.currentTime += 1;
+  button.pointerup();
+  button.pointerdown({preventDefault() {}});  // before the first recording is encoded
+  await settle();
+  rec.audio.currentTime += 1;
+  button.pointerup();
+  await settle();
+  check(rec.requests.length === 2, 'a recording still being encoded when the next one starts is dropped');
+
+  await rec.elements.handsfree.onclick();
+  const frame = level => { rec.worklet.port.onmessage({data: new Float32Array(4800).fill(level)}); rec.audio.currentTime += 0.1; };
+  for (let i = 0; i < 2; i++) frame(0.1);
+  const heardFree = rec.recorders.at(-1);
+  check(heardFree.stream === rec.destination.stream && heardFree.state === 'recording', 'hands-free records the delayed copy once it hears speech');
+  for (let i = 0; i < 4; i++) frame(0.1);
+  for (let i = 0; i < 9; i++) frame(0);
+  await settle();
+  check(heardFree.state === 'inactive' && rec.requests.length === 3, 'and sends it after a pause');
+
+  const safari = load('supported', ['audio/mp4']);
+  await settle();
+  safari.elements.talk.listeners.pointerdown({preventDefault() {}});
+  await settle();
+  safari.elements.talk.listeners.pointerdown({preventDefault() {}});
+  await settle();
+  check(safari.recorders[0].options.mimeType === 'audio/mp4', 'where Opus is not recorded, MP4 is');
 
   for (const opus of ['unsupported', 'absent']) {
     const other = load(opus);

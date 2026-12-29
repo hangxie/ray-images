@@ -437,7 +437,13 @@ def test_voice_and_language_follow_the_request(client, backends):
 
 def test_audio_turn(client, backends):
     events = chat(client, audio=WAV, system_prompt="   ")
-    assert events[0] == {"type": "transcript", "text": "Hello.", "language": "english", "seconds": events[0]["seconds"]}
+    assert events[0] == {
+        "type": "transcript",
+        "text": "Hello.",
+        "language": "english",
+        "seconds": events[0]["seconds"],
+        "format": "wav",
+    }
     assert events[1] == {"type": "user", "content": "Hello.\n\n(Reply in English.)"}
     assert events[-1]["type"] == "done" and "stt" in events[-1]["timings"]
     (stt,) = backends.sent("stt")
@@ -447,6 +453,24 @@ def test_audio_turn(client, backends):
     assert llm["messages"][-1] == {"role": "user", "content": "Hello.\n\n(Reply in English.)"}
     assert llm["messages"][0]["content"] == serve_chat.system_message("Be brief.", "")
     assert {t["language"] for t in backends.sent("tts")} == {"english"}
+
+
+@pytest.mark.parametrize(
+    ("data", "extension", "content_type"),
+    [
+        (b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01webm", "webm", "audio/webm"),  # Chrome's MediaRecorder
+        (b"OggS\x00\x02" + bytes(22), "ogg", "audio/ogg"),  # Firefox's
+        (b"\x00\x00\x00\x1cftypiso5", "m4a", "audio/mp4"),  # Safari's
+        (b"RIFF....WAVEfmt ", "wav", "audio/wav"),
+    ],
+)
+def test_recording_reaches_stt_as_its_container(client, backends, caplog, data, extension, content_type):
+    caplog.set_level(logging.INFO, "ray.serve")
+    events = chat(client, audio=base64.b64encode(data).decode())
+    (stt,) = backends.sent("stt")
+    assert f'name="file"; filename="speech.{extension}"\r\nContent-Type: {content_type}\r\n\r\n'.encode() + data in stt
+    assert events[0]["format"] == extension
+    assert f"Recording: {extension}, {len(data)} bytes" in caplog.messages
 
 
 def test_turns_extend_the_previous_prompt(client, backends):
@@ -589,6 +613,7 @@ def test_tts_without_an_event_stream_is_an_error(client, backends):
         (b"[", "Expecting value"),
         (b'{"text": "  "}', "Send audio or text"),
         (b'{"audio": "not base64!"}', "base64"),
+        (b'{"audio": "SUQzBAA="}', "audio must be WebM, Ogg, MP4 or WAV"),  # an MP3's ID3 tag
         (b'{"text": "Hi", "history": "x"}', "history must be a list"),
         (b'{"text": "Hi", "system_prompt": 3}', "system_prompt must be a string"),
         (b'{"text": "Hi", "summary": ["x"]}', "summary must be a string"),
@@ -648,7 +673,7 @@ def test_busy_tts_voices_is_502(client, backends):
 
 def test_whisper_language_codes(client, backends):
     backends.transcript = {"text": "Ni hao", "language": "zh"}
-    chat(client, audio=base64.b64encode(b"wav").decode())
+    chat(client, audio=WAV)
     assert all(t["language"] == "chinese" for t in backends.sent("tts"))
     assert all(path != "GET /tts/health" for path, _ in backends.requests)
 

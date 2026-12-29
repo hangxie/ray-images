@@ -49,8 +49,12 @@
 <div id="status"></div>
 <script>
 const $ = id => document.getElementById(id);
-const TARGET_RATE = 16000;
-let ctx, mic, recorder, frames = [], recording = false;
+// MediaRecorder's compressed formats, Opus first; STT decodes each.
+const RECORDING_TYPES = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'];
+const RECORDING_BITRATE = 32000;
+// `levels` feeds hands-free VAD and the meter; `delayed` is the microphone `VAD.preroll` behind, for hands-free to
+// record. `take` is the recording in progress; `utterance` counts them, so one finishing after the next began is dropped.
+let ctx, stream, delayed, levels, recording = false, take = null, utterance = 0;
 // The conversation as the LLM got it, and the summary that replaced its earlier messages; `conversation` counts
 // New conversation clicks, so a compaction that returns after one is dropped.
 let history = [], summary = '', compacting = false, conversation = 0;
@@ -60,7 +64,7 @@ let controller = null, sources = [], nextTime = 0, turn = null;
 const VAD = {preroll: 0.3, onset: 0.15, onsetPlaying: 0.35, ratio: 3, ratioPlaying: 6, keepRatio: 2,
   minLevel: 0.01, hangover: 0.8, minSpeech: 0.3, maxUtterance: 30, floorUp: 3, floorDown: 0.3};
 let handsFree = false, wakeLock = null;
-const vad = {floor: 0.005, above: 0, silence: 0, voiced: 0, length: 0, ring: [], ringLength: 0, auto: false, meterAt: 0, peak: 0};
+const vad = {floor: 0.005, above: 0, silence: 0, voiced: 0, length: 0, auto: false, meterAt: 0, peak: 0};
 
 function status(text) { $('status').textContent = text; }
 function idleStatus() { status(handsFree ? 'Hands-free: listening for speech' : ''); }
@@ -104,14 +108,22 @@ function audioCodec() {
 
 async function start() {
   ctx = ctx || new AudioContext();
-  const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
+  stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
   const worklet = `registerProcessor('rec', class extends AudioWorkletProcessor {
     process(inputs) { if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice(0)); return true; } });`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], {type: 'application/javascript'})));
-  mic = ctx.createMediaStreamSource(stream);
-  recorder = new AudioWorkletNode(ctx, 'rec');
-  recorder.port.onmessage = e => { if (recording) frames.push(e.data); if (handsFree) detect(e.data); };
-  mic.connect(recorder);
+  const mic = ctx.createMediaStreamSource(stream);
+  // A recording started once speech is heard keeps its first syllable.
+  const delay = ctx.createDelay(1);
+  delay.delayTime.value = VAD.preroll;
+  delayed = ctx.createMediaStreamDestination();
+  delayed.channelCount = 1;
+  mic.connect(delay);
+  delay.connect(delayed);
+  const node = new AudioWorkletNode(ctx, 'rec');
+  node.port.onmessage = e => { if (handsFree) detect(e.data); };
+  mic.connect(node);
+  levels = node;
   $('talk').textContent = 'Hold to talk (or hold Space)';
 }
 
@@ -123,9 +135,6 @@ function detect(frame) {
   const playing = ctx.currentTime < nextTime;
   const threshold = Math.max(VAD.minLevel, vad.floor * (playing ? VAD.ratioPlaying : VAD.ratio));
   if (!recording) {
-    // Keep the last `preroll` of audio so the first syllable before the trigger is not lost.
-    vad.ring.push(frame); vad.ringLength += dt;
-    while (vad.ringLength - vad.ring[0].length / ctx.sampleRate > VAD.preroll) vad.ringLength -= vad.ring.shift().length / ctx.sampleRate;
     if (rms > threshold) vad.above += dt;
     else {
       vad.above = 0;
@@ -135,7 +144,7 @@ function detect(frame) {
     }
     if (vad.above >= (playing ? VAD.onsetPlaying : VAD.onset)) {
       const voiced = vad.above;
-      beginUtterance(vad.ring);
+      beginUtterance(delayed.stream);
       Object.assign(vad, {auto: true, silence: 0, voiced, length: voiced});
     }
   } else if (vad.auto) {
@@ -162,43 +171,48 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 async function toggleHandsFree() {
-  if (!recorder) { try { await start(); } catch (err) { status(`Microphone unavailable: ${err.message}`); return; } }
+  if (!levels) { try { await start(); } catch (err) { status(`Microphone unavailable: ${err.message}`); return; } }
   await ctx.resume();
   handsFree = !handsFree;
   $('handsfree').textContent = `Hands-free: ${handsFree ? 'on' : 'off'}`;
   $('handsfree').classList.toggle('on', handsFree);
   $('meter').classList.toggle('on', handsFree);
-  Object.assign(vad, {above: 0, ring: [], ringLength: 0});
+  vad.above = 0;
   if (handsFree) keepAwake();
   else {
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-    if (recording && vad.auto) { recording = false; vad.auto = false; frames = []; $('talk').classList.remove('recording'); }
+    if (recording && vad.auto) stopRecording();
   }
   if (!turn) idleStatus();
 }
 
-function downsample(samples, rate) {
-  if (rate <= TARGET_RATE) return samples;
-  const ratio = rate / TARGET_RATE, out = new Float32Array(Math.floor(samples.length / ratio));
-  for (let i = 0; i < out.length; i++) {
-    const from = Math.floor(i * ratio), to = Math.min(samples.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    for (let j = from; j < to; j++) sum += samples[j];
-    out[i] = sum / Math.max(1, to - from);
-  }
-  return out;
+// One recording of `source`, the encoded file once it stops, and when it started.
+function record(source) {
+  const mimeType = RECORDING_TYPES.find(type => MediaRecorder.isTypeSupported(type)) ?? '';
+  const media = new MediaRecorder(source, {mimeType, audioBitsPerSecond: RECORDING_BITRATE});
+  const chunks = [];
+  media.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise((resolve, reject) => {
+    media.onstop = () => resolve(new Blob(chunks, {type: media.mimeType}));
+    media.onerror = e => reject(e.error ?? new Error('recorder failed'));
+  });
+  done.catch(() => {});  // a discarded recording's failure goes unreported
+  media.start();
+  return {media, done, started: ctx.currentTime};
 }
 
-function wavBase64(samples, rate) {
-  const buffer = new ArrayBuffer(44 + samples.length * 2), view = new DataView(buffer);
-  const text = (offset, s) => [...s].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
-  text(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); text(8, 'WAVEfmt ');
-  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-  text(36, 'data'); view.setUint32(40, samples.length * 2, true);
-  samples.forEach((s, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 0x7fff, true));
+function stopRecording() {
+  recording = false; vad.auto = false;
+  $('talk').classList.remove('recording');
+  const current = take;
+  take = null;
+  current?.media.stop();
+  return current;
+}
+
+async function blobBase64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
   let binary = '';
-  const bytes = new Uint8Array(buffer);
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
 }
@@ -272,10 +286,11 @@ function opusPlayer(current) {
   return createOpusPlayer(ctx, schedule, () => current.cancelled, err => status(`Playback error: ${err.message}`));
 }
 
-async function send(payload, userText) {
+// `recorded` is a recording's size and when it was released, for the transcript's caption.
+async function send(payload, userText, recorded = null) {
   const codec = await audioCodec();
   interrupt();
-  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false, codec, bytes: 0, summary};
+  turn = {user: userText, reply: '', bot: null, userBubble: userText ? bubble('user', userText) : null, cancelled: false, codec, bytes: 0, summary, recorded};
   const current = turn;
   if (codec === 'opus') current.opus = opusPlayer(current);
   controller = new AbortController();
@@ -301,7 +316,9 @@ async function send(payload, userText) {
         if (event.type === 'transcript') {
           current.user = event.text;
           current.userBubble = bubble('user', event.text || '(nothing heard)');
-          current.userBubble.meta.textContent = `STT ${event.seconds}s · ${event.language || '?'}`;
+          const r = current.recorded;
+          const upload = r ? ` · sent ${Math.round(r.bytes / 1024)} kB ${event.format ?? '?'}, ${((performance.now() - r.released) / 1000).toFixed(2)}s after release` : '';
+          current.userBubble.meta.textContent = `STT ${event.seconds}s · ${event.language || '?'}${upload}`;
         } else if (event.type === 'user') {
           current.user = event.content;
         } else if (event.type === 'text') {
@@ -342,16 +359,18 @@ async function send(payload, userText) {
 }
 
 async function pressTalk() {
-  if (!recorder) { try { await start(); } catch (err) { status(`Microphone unavailable: ${err.message}`); } return; }
+  if (!levels) { try { await start(); } catch (err) { status(`Microphone unavailable: ${err.message}`); } return; }
   if (recording) return;
   await ctx.resume();
-  beginUtterance([]);
+  beginUtterance(stream);
 }
 
-function beginUtterance(preroll) {
+function beginUtterance(source) {
   interrupt();
-  frames = preroll.slice(); recording = true;
-  Object.assign(vad, {auto: false, ring: [], ringLength: 0, above: 0});
+  utterance++;
+  Object.assign(vad, {auto: false, above: 0});
+  try { take = record(source); } catch (err) { status(`Recording failed: ${err.message}`); return; }
+  recording = true;
   $('talk').classList.add('recording');
   status('Listening…');
 }
@@ -363,16 +382,12 @@ function releaseTalk() {
 }
 
 function endUtterance(keep, shortMessage) {
-  recording = false; vad.auto = false;
-  $('talk').classList.remove('recording');
-  const length = frames.reduce((n, f) => n + f.length, 0);
-  if (!keep || length < ctx.sampleRate * 0.3) { frames = []; if (shortMessage) status(shortMessage); else idleStatus(); return; }
-  const samples = new Float32Array(length);
-  let offset = 0;
-  for (const f of frames) { samples.set(f, offset); offset += f.length; }
-  frames = [];
-  const rate = Math.min(ctx.sampleRate, TARGET_RATE);
-  send({audio: wavBase64(downsample(samples, ctx.sampleRate), rate)}, '');
+  const current = stopRecording(), released = performance.now(), id = utterance;
+  if (!keep || ctx.currentTime - current.started < 0.3) { if (shortMessage) status(shortMessage); else idleStatus(); return; }
+  current.done.then(async blob => {
+    const audio = await blobBase64(blob);
+    if (id === utterance) send({audio}, '', {bytes: blob.size, released});
+  }).catch(err => { if (id === utterance) status(`Recording failed: ${err.message}`); });
 }
 
 $('talk').addEventListener('pointerdown', e => { e.preventDefault(); pressTalk(); });
