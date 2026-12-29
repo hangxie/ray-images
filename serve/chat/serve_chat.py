@@ -1,6 +1,7 @@
 """Ray Serve voice chat: speech -> STT -> streamed LLM reply -> TTS per sentence, streamed back to the browser.
 
-`GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (NDJSON events, audio as `pcm` or `opus`),
+`GET /` (chat.html), `GET /health`, `GET /api/voices`, `POST /api/chat` (a recording as MediaRecorder made it, or text;
+NDJSON events back, audio as `pcm` or `opus`),
 `POST /api/compact` (the conversation folded into a summary). STT, the LLM and TTS are OpenAI-style URLs, so replicas
 are CPU-only. Worker threads call them; an interrupt shuts their sockets. `GET /tts/` and `GET /stt/` are consoles for
 the TTS and STT APIs, relayed under the same prefixes.
@@ -426,14 +427,27 @@ async def read_body(request, limit):
     return bytes(body)
 
 
-def transcribe(config, turn, audio):
+def recording_file(audio):
+    """A recording's file extension and type, by its container's first bytes."""
+    if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+        return "wav", "audio/wav"
+    if audio[:4] == b"OggS":
+        return "ogg", "audio/ogg"
+    if audio[:4] == b"\x1a\x45\xdf\xa3":  # EBML, as WebM starts
+        return "webm", "audio/webm"
+    if audio[4:8] == b"ftyp":
+        return "m4a", "audio/mp4"
+    raise ValueError("audio must be WebM, Ogg, MP4 or WAV")
+
+
+def transcribe(config, turn, audio, extension, content_type):
     boundary = uuid.uuid4().hex
     body = b"".join(
         [
             f'--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n'.encode(),
             f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper\r\n'.encode(),
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
-            "Content-Type: audio/wav\r\n\r\n".encode(),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.{extension}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode(),
             audio,
             f"\r\n--{boundary}--\r\n".encode(),
         ]
@@ -812,6 +826,8 @@ class Chat:
         try:
             req = json.loads(await read_body(request, MAX_REQUEST_BYTES))
             audio = base64.b64decode(req["audio"], validate=True) if req.get("audio") else None
+            if audio:
+                recording_file(audio)
             text = req.get("text") if isinstance(req.get("text"), str) else ""
             if not audio and not text.strip():
                 raise ValueError("Send audio or text")
@@ -860,8 +876,10 @@ class Chat:
         try:
             detected = None
             if audio:
+                extension, content_type = recording_file(audio)
+                logger.info("Recording: %s, %d bytes", extension, len(audio))
                 try:
-                    result = await asyncio.to_thread(transcribe, self.config, turn, audio)
+                    result = await asyncio.to_thread(transcribe, self.config, turn, audio, extension, content_type)
                 except Exception as exc:
                     finished = True
                     yield line({"type": "error", "stage": "stt", "message": str(exc)})
@@ -869,7 +887,8 @@ class Chat:
                 timings["stt"] = round(time.perf_counter() - started, 2)
                 text = (result.get("text") or "").strip()
                 detected = result.get("language")
-                yield line({"type": "transcript", "text": text, "language": detected, "seconds": timings["stt"]})
+                transcript = {"text": text, "language": detected, "seconds": timings["stt"], "format": extension}
+                yield line({"type": "transcript", **transcript})
                 if not text:
                     finished = True
                     yield line({"type": "done", "reply": "", "timings": timings})
