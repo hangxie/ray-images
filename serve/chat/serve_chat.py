@@ -337,7 +337,7 @@ class Turn:
 
 
 def auth(token):
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return {"Authorization": f"Bearer {token.strip()}"} if token else {}
 
 
 def console_page(name, languages):

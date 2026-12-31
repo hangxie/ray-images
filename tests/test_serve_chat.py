@@ -352,6 +352,16 @@ def test_tokens_are_sent_to_their_backend(backends):
     assert ("GET /tts/audio/voices", "Bearer tts-pat") in backends.requests
 
 
+def test_token_trailing_newline_is_stripped(backends):
+    tokens = {"STT": "", "LLM": "", "TTS": "tts-pat\n"}
+    client = serve_client(serve_chat, make_replica(backends, tokens=tokens))
+    try:
+        client.get("/api/voices")
+    finally:
+        serve_chat.api.dependency_overrides.clear()
+    assert ("GET /tts/audio/voices", "Bearer tts-pat") in backends.requests
+
+
 def test_unknown_route_is_json_404(client):
     response = client.get("/nope")
     assert response.status_code == 404

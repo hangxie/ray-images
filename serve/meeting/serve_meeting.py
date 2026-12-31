@@ -74,7 +74,7 @@ def settings():
 
 
 def auth(token):
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return {"Authorization": f"Bearer {token.strip()}"} if token else {}
 
 
 def speaker_parts(audio, turns):

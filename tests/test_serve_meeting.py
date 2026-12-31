@@ -298,6 +298,23 @@ def test_stream_language_is_given(client, replica):
     assert events[0]["language"] == "english" and replica.calls[-1][1] == "en"
 
 
+def test_stt_token_trailing_newline_is_stripped(client, replica, monkeypatch):
+    monkeypatch.setattr(serve_meeting, "PARTIAL_SECONDS", 1e9)
+    replica.config = {"stt_url": "http://localhost:9/v1", "stt_token": "test\n"}
+    import httpx
+
+    seen = []
+
+    def whisper(request):
+        seen.append(request.headers["Authorization"])
+        return httpx.Response(200, json={"language": "en", "segments": []})
+
+    del replica.transcribe
+    replica.whisper = httpx.AsyncClient(transport=httpx.MockTransport(whisper))
+    stream(client, speech(1.0))
+    assert seen == ["Bearer test"]
+
+
 def test_stream_skips_empty_text(client, replica):
     async def empty(*args, **kwargs):
         return [], "en"
