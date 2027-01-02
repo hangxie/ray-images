@@ -13,10 +13,9 @@ section, form {background: white; padding: 1.2rem; margin: 1rem 0; border-radius
 .field label {font-family: ui-monospace, monospace; font-size: .9rem; padding-top: .5rem; overflow-wrap: anywhere}
 .field small {grid-column: 2; color: #526173}
 details {margin: .8rem 0} summary {cursor: pointer} pre {white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem}
-nav, .muted {color: #526173; font-size: .9rem} #message {color: #a32222} #text {white-space: pre-wrap; font-size: 1.1rem}
+.muted {color: #526173; font-size: .9rem} #message {color: #a32222} #text {white-space: pre-wrap; font-size: 1.1rem}
 #version {font-size: .75rem; font-weight: normal; color: #64748b}
 </style>
-<nav><a href="../">Voice chat</a> · <a href="../tts/">Text to speech</a></nav>
 <h1>Speech to text <span id="version">{{VERSION}}</span></h1>
 <p id="engine" class="muted">Loading engine details…</p>
 <form id="form">
@@ -41,7 +40,7 @@ nav, .muted {color: #526173; font-size: .9rem} #message {color: #a32222} #text {
 const LANGUAGES = {{LANGUAGES}};
 const ENDPOINTS = {'/v1/audio/transcriptions': 'Transcription', '/v1/audio/translations': 'Translation to English'};
 const MAIN = ['language', 'prompt', 'response_format', 'stream', 'timestamp_granularities[]', 'temperature'];
-const RATE = 16000, MAX_SECONDS = 900;  // 15 min of 16 kHz WAV stays under the 32 MiB upload limit
+const RATE = 16000, MAX_SECONDS = 780;  // 13 min of 16 kHz WAV (~25 MB, vLLM's default upload limit)
 let spec, served, fields = [], clip = null, run, ctx, frames = null;
 
 function showForm() {

@@ -79,10 +79,22 @@ COPY --chown=ray:users docker/vllm/whisper-prompt.patch /tmp/whisper-prompt.patc
 RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && patch --batch --forward --fuzz=0 -p1 < /tmp/whisper-prompt.patch \
     && rm /tmp/whisper-prompt.patch
+# Serve the TTS and STT web consoles at GET / when vllm serves a speech model.
+COPY --chown=ray:users docker/vllm/speech-ui.patch /tmp/speech-ui.patch
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && patch --batch --forward --fuzz=0 -p1 < /tmp/speech-ui.patch \
+    && rm /tmp/speech-ui.patch
 RUN purelib="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && python3 -m compileall -q "${purelib}/vllm_omni" "${purelib}/vllm" \
     && pip check
 
+COPY --chown=ray:users serve/common/speech_languages.py /home/ray/serve/common/speech_languages.py
+COPY --chown=ray:users serve/speech/ /home/ray/serve/speech/
+# A .pth file instead of PYTHONPATH so deployments that override PYTHONPATH still import speech_ui.
+RUN printf '%s\n' /home/ray/serve/common /home/ray/serve/speech > "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/speech_ui.pth" \
+    && python3 -c "import sys; sys.modules['pyarrow'] = None; from fastapi import FastAPI; from speech_ui import attach; a, b, c = FastAPI(), FastAPI(), FastAPI(); attach(a, ('speech',)); attach(b, ('transcription',)); attach(c, ('generate',)); assert any(r.path == '/' for r in a.routes); assert any(r.path == '/' for r in b.routes); assert not any(r.path == '/' for r in c.routes)"
+
 # Last, so a new version only changes image metadata and keeps the build cache
 ARG VERSION=dev
+RUN printf '%s\n' "${VERSION}" > /home/ray/serve/VERSION
 LABEL org.opencontainers.image.version="${VERSION}"

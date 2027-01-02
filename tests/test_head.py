@@ -9,11 +9,11 @@ from typing import Any, cast
 import pytest
 from ray import cloudpickle
 
-import serve_chat
 import serve_meeting
+import speech_ui
 
 SERVE = Path(__file__).resolve().parent.parent / "serve"
-APPS = [SERVE / name for name in ("common", "chat", "meeting")]
+APPS = [SERVE / name for name in ("common", "speech", "meeting")]
 REPLICA_ONLY = [
     "torch",
     "torchaudio",
@@ -38,9 +38,9 @@ class Head:
 
 
 sys.meta_path.insert(0, Head())
-import serve_chat, serve_meeting
+import serve_meeting, speech_ui
 
-print(serve_chat.app, serve_meeting.app)
+print(serve_meeting.app, speech_ui.attach)
 """
 
 
@@ -52,20 +52,12 @@ def test_apps_import_without_replica_packages():
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("module", [serve_chat, serve_meeting])
+@pytest.mark.parametrize("module", [serve_meeting])
 def test_app_pickles(module):
     """Serve pickles the ingress app and replica class by value with their globals: nothing unpicklable there."""
     restored = cloudpickle.loads(cloudpickle.dumps(module.api))
     assert {r.path for r in restored.routes} == {r.path for r in module.api.routes}
     cloudpickle.loads(cloudpickle.dumps(module.app._bound_deployment.func_or_class))
-
-
-def test_chat_deployment_options():
-    """Chat holds no model: no GPU."""
-    deployment = cast(Any, serve_chat.Chat)
-    assert not deployment.ray_actor_options.get("num_gpus")
-    assert "runtime_env" not in deployment.ray_actor_options
-    assert deployment.max_ongoing_requests == 16  # each open turn is one ongoing request
 
 
 def test_meeting_deployment_options():
@@ -78,10 +70,9 @@ def test_meeting_deployment_options():
 
 def test_apps_bind_head_settings():
     """Settings reach replicas only as bind() arguments."""
-    assert serve_chat.app._bound_deployment.init_args == (serve_chat.settings(),)
     assert serve_meeting.app._bound_deployment.init_args == (serve_meeting.settings(),)
 
 
 def test_apps_share_version_file():
     """The build writes one VERSION file beside the app directories, and every app reads it."""
-    assert {m.VERSION_FILE for m in (serve_chat, serve_meeting)} == {SERVE / "VERSION"}
+    assert {m.VERSION_FILE for m in (serve_meeting, speech_ui)} == {SERVE / "VERSION"}

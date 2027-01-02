@@ -2,16 +2,16 @@
 
 Ray images for the homelab cluster, built from this repo and tagged together:
 
-- `hangxie/ray-vllm:<tag>` runs the GPU engines for LLMs, Whisper transcription, and Qwen3-TTS Base speech generation.
-- `hangxie/ray-voice:<tag>` runs two CPU Ray Serve apps, voice chat and meeting notes. Both call the configured speech engines over HTTP so frontend updates can roll out independently of the GPU models.
+- `hangxie/ray-vllm:<tag>` runs the GPU engines for LLMs, Whisper transcription, and Qwen3-TTS Base speech generation, and serves a web UI at `GET /` for the STT and TTS engines.
+- `hangxie/ray-voice:<tag>` runs the CPU Ray Serve app for meeting notes and includes `qwen-tts` for CPU voice profile encoding. Meeting notes calls the configured STT engine over HTTP so frontend updates can roll out independently of the GPU models.
 
 ```text
 docker/vllm/Dockerfile      hangxie/ray-vllm
 docker/voice/Dockerfile     hangxie/ray-voice
 scripts/                    build-time helpers (FlashInfer cache pruning); txt2mp3, txt2m4b
-serve/chat/                 voice chat Serve app (serve_chat.py, chat.html), importable as serve_chat:app
+serve/speech/               STT and TTS web consoles served at GET / by hangxie/ray-vllm
 serve/meeting/              meeting notes Serve app (serve_meeting.py, meeting.html), importable as serve_meeting:app
-serve/common/               code the Serve apps share (caller_log.py)
+serve/common/               code shared across the apps (caller_log.py, speech_languages.py)
 tests/                      CPU test suite (pytest)
 pyproject.toml, uv.lock     development environment (uv), ruff, mypy and pytest settings
 ```
@@ -54,7 +54,7 @@ curl --fail-with-body http://localhost:8111/v1/audio/transcriptions -F model=whi
 
 Use the matching `ray-voice` image for the CPU voice preparation step. It includes `qwen-tts==0.1.1` for the [homelab encoder](https://github.com/hangxie/homelab/pull/344), which converts reference audio and transcripts into Omni profiles.
 
-Register named voices and their reference transcripts on the Omni server before using voice chat. The standalone recorder and TTS playground have been retired. The engine endpoints accept OpenAI-style transcription and speech requests directly.
+Register named voices and their reference transcripts on the Omni server before synthesizing with named voices. When `vllm serve` runs a TTS (`speech`) or STT (`transcription`) model, `docker/vllm/speech-ui.patch` attaches its web console from `serve/speech/` at `GET /` (excluded from OpenAPI; LLM servers get no root route). Each page builds its form from the engine's `openapi.json`, displays the image tag from `serve/VERSION` alongside the engine's `version` and `v1/models`, and calls the engine's relative endpoints directly so browser traffic behind the engine's own auth proxy needs no relay or separate tokens. The TTS page plays SSE or raw PCM and WAV streams as they arrive, and the STT page records up to 13 minutes of 16 kHz WAV (under vLLM's 25 MB upload limit) or uploads an audio/video file.
 
 The base is the slim `rayproject/ray:2.59.0-py312-cpu` image, with no CUDA toolkit. torch brings its CUDA runtime as pip wheels, and the NVIDIA container toolkit mounts the driver. `gcc` is installed because Triton compiles small launcher stubs at runtime.
 
@@ -99,41 +99,6 @@ python3 -c "from vllm import LLM; LLM(model='s3://<bucket>/<model>', load_format
 
 `scripts/txt2mp3.py` narrates a text file into one MP3, and `scripts/txt2m4b.py` a book into a chaptered m4b; their `--help` describes them. Each non-empty line is a paragraph, synthesized with `POST /v1/audio/speech` as a WAV, so they need Python 3.11+ and FFmpeg but nothing from this repository's environment. `scripts/tts_client.py`, which both use, spreads paragraphs over every endpoint in `~/.config/mlx-tts/endpoints.toml` (or `--endpoints`), or sends them to one `--tts-url`, with a bearer token for each; an endpoint URL is the app's base, with or without `/v1`. They came from site-up's `ai/mlx-tts-svc`, and the MLX service itself can no longer be an endpoint, since it only speaks `/api/tts`.
 
-## Voice chat
-
-`serve_chat:app` is site-up's former voice chat ([`media/voice-chat`](https://github.com/hangxie/site-up/tree/aaaad01/media/voice-chat), since removed there) as a Serve app, and now the only voice chat. The page records speech; the replica sends it to STT for a transcript, streams a reply from an OpenAI-compatible LLM, and has TTS speak it one sentence at a time, so the first sentence plays while the rest is still being generated. The turn pipeline, the NDJSON events, and the page are the site-up service's; its README describes how a turn works. A WebSocket transport is tracked in [#14](https://github.com/hangxie/ray-images/issues/14).
-
-Mount it at its own route prefix, for example `route_prefix: /chat`, and open the page with a trailing slash (`/chat/`), since it uses relative URLs: `GET /` (page), `GET /health`, `GET /api/voices`, `POST /api/chat`, `POST /api/compact`, and the TTS and STT consoles at `GET /tts/` and `GET /stt/` with the engine calls they relay.
-
-- It holds no models, so a replica asks for one CPU (Serve's default) and no GPU, and runs in the system Python: its imports are the standard library, NumPy, SciPy, FastAPI, and Ray.
-- STT, the LLM, and TTS are URLs, so each can be this cluster's Serve apps, the Mac's llama.cpp, or anything else with the same API.
-- A turn is one streamed request that mostly waits on the backends, so a replica takes up to `CHAT_MAX_ONGOING_REQUESTS` turns at once instead of TTS's one.
-- The page records each utterance with MediaRecorder at 32 kb/s, as Opus in WebM or Ogg where the browser records it and as AAC in MP4 otherwise (older Safari), instead of 16 kHz WAV at 256 kb/s: an eighth of the upload, which matters most on a phone's uplink. MediaRecorder works in every current browser, unlike WebCodecs' `AudioEncoder`, which Firefox for Android and Safari before 26 lack. The replica passes the file to STT as it came, named by its container's first bytes (WebM, Ogg, MP4 or WAV, all formats OpenAI's transcription API takes), and vLLM decodes it, with FFmpeg for WebM and MP4. It still travels as base64 in the JSON request: on 32 kb/s audio that is about 13 KB per 10 s, too little to add a multipart parser to the image. Hands-free records a copy of the microphone delayed by its 0.3 s pre-roll, so a recording started once speech is heard keeps the first syllable. The transcript's caption shows the upload's size, its format as the replica found it, and how long after release the transcript arrived; next to STT's own time, that is what the upload costs. The replica logs each recording's format and size, never its content.
-- The page keeps the conversation and sends all of it with each turn, which only ever adds to the end of the LLM's prompt, so the LLM's prefix cache serves everything before the new message. The system message stays the same through a conversation. The turn's reply language, which small models otherwise take from the history, ends the user's message instead, as in `(Reply in Chinese.)`, and the page keeps that message exactly as the `user` event says the LLM got it. Only a changed system prompt or a new summary changes the prompt's start, and on a model with recurrent layers, such as Qwen4-35B-A3B, which can resume only from saved state, that means re-reading the whole conversation.
-- Once a turn's prompt and reply reach `CHAT_CONTEXT_TOKENS`, as the LLM's `usage` counts them (asked for with `stream_options.include_usage`) or else estimated at 3 bytes a token, `done` says `compact`. The page then calls `POST /api/compact` in the background: the LLM summarizes the conversation, the summary joins the system message, and only the last two exchanges stay word for word. That request is the conversation as its turns sent it plus a request for notes, so the cache serves it too, and the summary covers the kept exchanges as well. Compacting once in a while, instead of dropping the oldest turn each time, keeps the prompt's start stable; the budget sits well below the LLM's context so that a cache miss, which re-reads it all, stays short. The reply's caption shows the prompt's tokens and how many came from the cache.
-- Voice chat always asks Omni for 24 kHz PCM over SSE, since Omni streams only `pcm` and `wav` ([vllm-omni#2461](https://github.com/vllm-project/vllm-omni/issues/2461), a request for streamed Opus, was closed as not planned). The page's Audio setting picks what the replica passes on, sent as `codec` with each `POST /api/chat`: Auto (the default) takes `opus` where the browser's WebCodecs `AudioDecoder` decodes Opus and `pcm` elsewhere; Opus and PCM force one. A PCM event is one piece as Omni sent it, with `sample_rate` and `seconds`, at 384 kb/s before base64. For Opus the replica encodes each sentence as its own Ogg Opus stream with libsndfile, at 32 kb/s ([hangxie/homelab#332](https://github.com/hangxie/homelab/issues/332)) in 20 ms frames, and sends each piece's new whole Ogg pages as `opus`: about 34 kb/s with page headers, a tenth of PCM. It cuts a page every 50 ms, libsndfile's minimum, instead of every second, which would hold each piece back until the next. Encoding takes about 20 ms of one core per second of audio. The page demuxes the Ogg pages itself, since browsers have no streaming Ogg player, and feeds one `AudioDecoder` per turn so sentences play back to back; each later sentence's 6.5 ms Opus pre-skip is played rather than trimmed. The reply's caption shows the codec and how much audio arrived. WAV and MP3 aren't offered: a streamed WAV is PCM with a header, and MP3 pads every piece, which gaps at the joins.
-- `/tts/` and `/stt/` are consoles for the TTS and STT APIs, behind the same login as the chat page. Each builds its form from its engine's OpenAPI schema, so every request parameter appears with its type, default and description, and only the ones set are sent. The header shows the page's image tag and the engine's vLLM version and model, from its `version` and `v1/models`. The pages call relative paths that the replica relays to `CHAT_TTS_URL` or `CHAT_STT_URL` with its tokens: `GET version`, `openapi.json` and `v1/models` for both, `GET v1/audio/voices` and `POST v1/audio/speech` for TTS, and `POST v1/audio/transcriptions` and `v1/audio/translations` for STT; anything else is a 404. A path under `v1/` goes to the engine's URL, and the rest to its root, the URL without `/v1`. Answers stream back as the engine sends them, so TTS's SSE or raw PCM and WAV play as they arrive, and a browser that leaves closes the engine's request. A request is capped at 32 MiB, and the STT page records up to 15 minutes of 16 kHz WAV.
-- A client that disconnects cancels its turn: the replica shuts its in-flight STT, LLM, and TTS connections, so TTS stops synthesizing at the next frame.
-- Backend connections are kept alive and shared by a replica's turns, so STT calls and TTS sentences skip the TCP and TLS handshakes; through the homelab's HTTPS Gateway the handshake was ~28 of the ~33 ms each call cost. A connection is reused only after its response was read to the end, a pooled one the server has closed is replaced on the next request, and an interrupted turn's connections are closed, not pooled. The streamed LLM reply's connection is closed after `[DONE]`, since it is one call per turn.
-- The page header and `/health` show the image tag, which the build writes to `serve/VERSION`, shared by all the apps; it reads `dev` outside the image.
-- There is no client-IP allowlist, unlike on `media`; access control belongs to the deployment in front, as for TTS and STT. The `CHAT_*_TOKEN`s are only what the replica sends to its backends, for example a PAT when TTS sits behind the Gateway's bearer check.
-
-| Setting | Default | Effect |
-|---|---|---|
-| `CHAT_STT_URL` | `http://localhost:5005/v1` | OpenAI-compatible base URL for `/audio/transcriptions` |
-| `CHAT_LLM_URL` | `http://localhost:8080/v1` | OpenAI-compatible base URL for streamed `/chat/completions` |
-| `CHAT_LLM_MODEL` | `qwen3.5-9b-q8-uncensored` | Model ID sent with each LLM request |
-| `CHAT_LLM_MAX_TOKENS` | `512` | Cap on each reply |
-| `CHAT_CONTEXT_TOKENS` | `16384` | Prompt and reply tokens a conversation reaches before the page folds its earlier messages into a summary |
-| `CHAT_TTS_URL` | `http://localhost:5004/v1` | Omni base URL including `/v1` for voice discovery and synthesis |
-| `CHAT_VOICE` | unset | Voice for turns that name none; the page defaults to it, else to TTS's first voice |
-| `CHAT_SYSTEM_PROMPT` | short, spoken, same-language replies | Sets the deployment default. The page remembers a custom system prompt in this browser and sends it as `system_prompt` on each `POST /api/chat` turn. A blank or omitted prompt uses the default. The app appends a reply-language rule to either prompt, then the summary once a conversation is compacted. |
-| `CHAT_STT_TOKEN`, `CHAT_LLM_TOKEN`, `CHAT_TTS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to that backend |
-| `CHAT_NUM_REPLICAS` | `1` | Replicas |
-| `CHAT_MAX_ONGOING_REQUESTS` | `16` | Turns (and page requests) a replica serves at once |
-
-As for TTS, set these in the application's `runtime_env` `env_vars`; they are read on the head and passed to the replicas through `Chat.bind()`.
-
 ## Meeting notes
 
 `serve_meeting:app` transcribes one long recording, such as a meeting, while people keep talking. It is a product on top of STT rather than part of it, so its page and the features planned for it (saved transcripts, summaries, speaker names) change without touching the GPU replica; see [#26](https://github.com/hangxie/ray-images/issues/26).
@@ -154,4 +119,4 @@ Mount it at its own route prefix, for example `route_prefix: /meeting`, and open
 | `MEETING_NUM_REPLICAS` | `1` | Replicas |
 | `MEETING_MAX_ONGOING_REQUESTS` | `16` | Meetings (and page requests) a replica serves at once |
 
-As for chat, set these in the application's `runtime_env` `env_vars`; they are read on the head and passed to the replicas through `Meeting.bind()`.
+Set these in the application's `runtime_env` `env_vars`; they are read on the head and passed to the replicas through `Meeting.bind()`.
