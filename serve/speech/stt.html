@@ -40,7 +40,7 @@ details {margin: .8rem 0} summary {cursor: pointer} pre {white-space: pre-wrap; 
 const LANGUAGES = {{LANGUAGES}};
 const ENDPOINTS = {'/v1/audio/transcriptions': 'Transcription', '/v1/audio/translations': 'Translation to English'};
 const MAIN = ['language', 'prompt', 'response_format', 'stream', 'timestamp_granularities[]', 'temperature'];
-const RATE = 16000, MAX_SECONDS = 900;  // 15 min of 16 kHz WAV (~29 MiB)
+const RATE = 16000, MAX_SECONDS = 780;  // 13 min of 16 kHz WAV (~25 MB, vLLM's default upload limit)
 let spec, served, fields = [], clip = null, run, ctx, frames = null;
 
 function showForm() {
