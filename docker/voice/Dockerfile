@@ -26,10 +26,9 @@ RUN pip install "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" "q
     && python3 -c "import sys; sys.modules['pyarrow'] = None; from qwen_tts import Qwen3TTSModel; import torch; assert torch.version.cuda is None"
 
 COPY --chown=ray:users serve/common/ /home/ray/serve/common/
-COPY --chown=ray:users serve/chat/ /home/ray/serve/chat/
 COPY --chown=ray:users serve/meeting/ /home/ray/serve/meeting/
-ENV PYTHONPATH=/home/ray/serve/common:/home/ray/serve/chat:/home/ray/serve/meeting${PYTHONPATH:+:${PYTHONPATH}}
-RUN python3 -c "import sys; sys.modules['pyarrow'] = None; import serve_chat, serve_meeting; print(serve_chat.app, serve_meeting.app)"
+ENV PYTHONPATH=/home/ray/serve/common:/home/ray/serve/meeting${PYTHONPATH:+:${PYTHONPATH}}
+RUN python3 -c "import sys; sys.modules['pyarrow'] = None; import serve_meeting; print(serve_meeting.app)"
 
 # Last, so a new version only changes image metadata and keeps the build cache
 ARG VERSION=dev

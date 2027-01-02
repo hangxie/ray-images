@@ -1,0 +1,13 @@
+--- a/vllm/entrypoints/launchers/app.py
++++ b/vllm/entrypoints/launchers/app.py
+@@ -50,6 +50,10 @@
+     # `engine_client=None` at Phase B (see `_init_endpoint_plugins_state`).
+     attach_endpoint_plugins(app, supported_tasks)
+ 
++    from speech_ui import attach as attach_speech_ui
++
++    attach_speech_ui(app, supported_tasks)
++
+     init_exception_handler(app)
+     init_entrypoints_middleware(args, app, supported_tasks)
+     app = sagemaker_standards_bootstrap(app)

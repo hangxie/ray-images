@@ -1,11 +1,11 @@
 # AGENTS.md
 
-Two container images for the homelab Ray clusters: `hangxie/ray-vllm` (Ray with vLLM and vLLM-Omni for GPU inference) and `hangxie/ray-voice` (CPU Ray Serve apps for voice chat and meeting notes). `README.md` says what they contain and why. CI runs `make check`; GPU behavior is only testable on the homelab cluster.
+Two container images for the homelab Ray clusters: `hangxie/ray-vllm` (Ray with vLLM, vLLM-Omni, and built-in STT/TTS web UIs for GPU inference) and `hangxie/ray-voice` (CPU Ray Serve app for meeting notes and CPU voice encoding). `README.md` says what they contain and why. CI runs `make check`; GPU behavior is only testable on the homelab cluster.
 
 ## Layout
 
 - `docker/vllm/Dockerfile`, `docker/voice/Dockerfile` — one per image, both built from the repository root.
-- `serve/{chat,meeting}/` — one Serve app each (`serve_<name>:app`), plus `serve/common/` for shared code; all on the image's `PYTHONPATH`.
+- `serve/meeting/` — meeting notes Serve app (`serve_meeting:app`), `serve/speech/` — STT and TTS web consoles attached to `vllm serve` at `GET /` in `hangxie/ray-vllm`, and `serve/common/` for shared code.
 - `scripts/` — FlashInfer pruning for the vLLM image; `scripts/check_markdown.py` enforces the Markdown rules below; `txt2mp3.py`/`txt2m4b.py` (with `tts_client.py`) narrate text through TTS and run outside the image.
 - `tests/` — CPU pytest suite. `pyproject.toml`/`uv.lock` are the dev environment only, not an image.
 
@@ -14,12 +14,12 @@ Two container images for the homelab Ray clusters: `hangxie/ray-vllm` (Ray with 
 - **Two images, one environment each.** Each Ray cluster runs one image on its head and workers. Both images use the same `RAY_VERSION` (`tests/test_pins.py`).
 - **Dependency checks.** `pip check` must pass in both images. No `--no-deps` or dropped dependencies to save space. In the voice image, keep torch/torchaudio at their `ARG`s on every install so nothing replaces them.
 - **Layer order.** Big, rarely changing layers first (vLLM and FlashInfer; torch in the voice image), Serve apps last.
-- **Serve app imports.** The head imports every app to build it, and chat and meeting replicas are CPU-only, so module-level imports are limited to stdlib, numpy, scipy, fastapi, ray and websockets; import `torch`, `torchaudio`, `onnxruntime`, `silero_vad` inside the replica. Nothing unpicklable at module level (e.g. `threading.local`): Serve pickles the FastAPI app.
+- **Serve app imports.** The head imports every app to build it, and meeting replicas are CPU-only, so module-level imports are limited to stdlib, numpy, scipy, fastapi, ray and websockets; import `torch`, `torchaudio`, `onnxruntime`, `silero_vad` inside the replica. Nothing unpicklable at module level (e.g. `threading.local`): Serve pickles the FastAPI app.
 - **Replica settings go through `bind()`.** Read settings on the head (`settings()`) and pass them to `.bind()`; module-level globals must not decide replica behavior. Don't give a deployment its own `runtime_env`: it replaces the application's, so replicas would lose its `env_vars` (e.g. `HF_HUB_OFFLINE`).
 - **Target GPUs.** The vLLM image's FlashInfer modules are pruned to `FLASHINFER_KEEP_ARCHS` (default `8.6`, the RTX 3050s); widen it before deploying elsewhere.
-- **HTTP surface.** TTS and STT speak OpenAI's APIs (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`) for OpenAI clients; this repo's own clients (the pages, voice chat, meeting notes, `scripts/tts_client.py`) use them too and change with them in the same PR. Voice chat reads named voices from Omni. Meeting owns the browser WebSocket at `/api/stream`.
+- **HTTP surface.** TTS and STT speak OpenAI's APIs (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`) for OpenAI clients and serve their own web UIs at `GET /`; this repo's own clients (the consoles, meeting notes, `scripts/tts_client.py`) use those APIs too and change with them in the same PR. Meeting owns the browser WebSocket at `/api/stream`.
 - **No auth in the image.** The deployment authenticates in front of the Serve apps; apps only log the identity headers it sets.
-- **Versions and labels.** Both images share one version stream. Test candidates are image tags `vX.Y.Z-rcN` only. A release is git tag `vX.Y.Z` on the merged commit plus both images rebuilt from cache with `VERSION=vX.Y.Z`, so only the version label (and the voice image's `serve/VERSION`) differ from the tested rc; the release notes say which image changed.
+- **Versions and labels.** Both images share one version stream. Test candidates are image tags `vX.Y.Z-rcN` only. A release is git tag `vX.Y.Z` on the merged commit plus both images rebuilt from cache with `VERSION=vX.Y.Z`, so only the version label (and each image's `serve/VERSION`) differ from the tested rc; the release notes say which image changed.
 - **Fix in place.** No parallel versions, shims, or `v2` copies.
 - **Comments.** Only where the code can't speak for itself: one terse line on why, as a fragment, not a story. Docstrings are a one-line summary plus anything surprising. Longer rationale goes in `README.md`.
 - **Docs.** `README.md` records *why* for non-obvious choices. Markdown prose has no hard line breaks (one line per paragraph or list item) and no tabs.

@@ -40,7 +40,7 @@ explicit = true
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts"]
+src = ["serve/common", "serve/speech", "serve/meeting", "serve", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PIE", "RUF"]
@@ -53,7 +53,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PIE", "RUF"]
 python_version = "3.12"
 check_untyped_defs = true
 files = ["serve", "scripts", "tests"]
-mypy_path = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts", "tests"]
+mypy_path = ["serve/common", "serve/speech", "serve/meeting", "serve", "scripts", "tests"]
 explicit_package_bases = true
 
 # No type information; flashinfer_jit_cache only exists in the image
@@ -63,7 +63,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["serve/common", "serve/chat", "serve/meeting", "serve", "scripts"]
+pythonpath = ["serve/common", "serve/speech", "serve/meeting", "serve", "scripts"]
 addopts = ["-ra", "--strict-markers"]
 filterwarnings = [
     "ignore::DeprecationWarning",
